@@ -1,0 +1,68 @@
+# Maintainer: Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
+pkgname=persona-chat-platform
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Conversational AI companion platform with Telegram-style UI, Hindsight/Qdrant memory and 9-layer security"
+arch=('x86_64')
+url="https://melawy.ru"
+license=('AGPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'sqlite')
+makedepends=('cargo' 'rust')
+optdepends=(
+    'ai-gateway: local inference routing gateway and firewall'
+    'qdrant: episodic vector memory backend'
+)
+backup=(
+    'etc/persona-chat-platform/config.toml'
+    'etc/persona-chat-platform/prompts/persona_system.md'
+)
+source=(
+    "persona-chat-platform.sysusers"
+    "persona-chat-platform.tmpfiles"
+)
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+    cd "$startdir/.."
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')" || cargo fetch
+}
+
+build() {
+    cd "$startdir/.."
+    export RUSTFLAGS="-C target-cpu=native"
+    export CARGO_TARGET_DIR=target
+    cargo build --workspace --release --frozen || cargo build --workspace --release
+}
+
+check() {
+    cd "$startdir/.."
+    export CARGO_TARGET_DIR=target
+    cargo test --workspace --release --frozen || cargo test --workspace --release
+}
+
+package() {
+    cd "$startdir/.."
+
+    # 1. Бинарники, конфигурация и системный промпт
+    install -Dm755 "target/release/persona-web" "${pkgdir}/usr/bin/persona-web"
+    install -Dm755 "target/release/persona-tg" "${pkgdir}/usr/bin/persona-tg-bot"
+    install -Dm644 "config.example.toml" "${pkgdir}/etc/${pkgname}/config.toml"
+    install -Dm644 "prompts/persona_system.md" \
+        "${pkgdir}/etc/${pkgname}/prompts/persona_system.md"
+
+    # 2. Systemd юнит
+    install -Dm644 "systemd/persona-web.service" \
+        "${pkgdir}/usr/lib/systemd/system/persona-web.service"
+
+    # 3. Системный пользователь (sysusers.d) и рабочая директория Btrfs +C (tmpfiles.d)
+    install -Dm644 "${srcdir}/persona-chat-platform.sysusers" \
+        "${pkgdir}/usr/lib/sysusers.d/persona-chat-platform.conf"
+    install -Dm644 "${srcdir}/persona-chat-platform.tmpfiles" \
+        "${pkgdir}/usr/lib/tmpfiles.d/persona-chat-platform.conf"
+
+    # 4. Лицензия AGPL-3.0-or-later и двуязычная документация
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 "README.ru.md" "${pkgdir}/usr/share/doc/${pkgname}/README.ru.md"
+}

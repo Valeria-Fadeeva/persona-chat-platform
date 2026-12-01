@@ -1,0 +1,113 @@
+# Эталонный конфигурационный файл для persona-chat-platform (AGPL-3.0-or-later)
+# Правило инвариантов: запрещено хардкодить URL в виде цельных строк.
+# Для каждого внешнего сервиса раздельно задаются host, port и endpoint.
+
+[server]
+bind_host = "0.0.0.0"
+bind_port = 8090
+public_origin = "https://example.com"
+database_path = "/var/lib/persona-chat-platform/data/persona.db"
+prompts_dir = "/etc/persona-chat-platform/prompts"
+system_prompt_file = "persona_system.md"
+max_body_bytes = 16384
+max_message_chars = 1000
+history_limit = 50
+debounce_window_ms = 1800
+
+[persona]
+name = "Алиса"
+age = 24
+bio = "Люблю ночные разговоры, тёплый чай, хорошую музыку и людей с чувством юмора."
+timezone = "Asia/Yekaterinburg"
+location_label = "Екатеринбург"
+time_cache_bucket_minutes = 10
+tg_username = "alisa_chat_persona"
+
+[llm]
+# Обращение строго через единый шлюз ai-gateway (порт 11440)
+host = "127.0.0.1"
+port = 11440
+chat_endpoint = "/v1/chat/completions"
+models_endpoint = "/v1/models"
+model_name = "WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf"
+trust_tier_header = "X-Trust-Tier"
+trust_tier_value = "untrusted_persona"
+request_timeout_secs = 45
+max_concurrent_slots = 2
+
+# Параметры гибридного маршрутизатора мышления (Per-Request Routing)
+thinking_word_threshold = 15
+thinking_budget_tokens = 120
+preserve_thinking_window = 2
+fast_max_tokens = 90
+thoughtful_max_tokens = 220
+
+# Параметры сэмплирования
+temperature = 0.85
+top_p = 0.95
+top_k = 64
+min_p = 0.00
+dry_multiplier = 0.8
+
+# Параметры постобработки баблов и имитации набора
+bubble_merge_max_chars = 90
+bubble_merge_max_words = 18
+max_bubbles_per_turn = 2
+typing_ms_per_char = 45
+typing_jitter_min_ms = 400
+typing_jitter_max_ms = 1100
+typing_clamp_min_ms = 900
+typing_clamp_max_ms = 5500
+
+[memory.hindsight]
+host = "127.0.0.1"
+port = 8888
+banks_endpoint = "/v1/default/banks"
+retain_endpoint = "/v1/default/banks/social-chat/memories"
+recall_endpoint = "/v1/default/banks/social-chat/memories/recall"
+bank_id = "social-chat"
+language = "russian"
+backfill_batch_size = 10
+
+[memory.bge]
+host = "127.0.0.1"
+port = 8081
+embeddings_endpoint = "/v1/embeddings"
+model_name = "bge-large-en-v1.5-f16.gguf"
+vector_dim = 1024
+
+[memory.qdrant]
+host = "127.0.0.1"
+http_port = 6333
+grpc_port = 6334
+collections_endpoint = "/collections"
+collection_name = "social_chat_episodes"
+hnsw_m = 16
+hnsw_ef_construct = 128
+hnsw_ef_search = 64
+quantization_quantile = 0.99
+oversampling = 2.0
+
+[identity_linker]
+invite_code_ttl_hours = 24
+pattern_match_lookback_days = 7
+auto_link_threshold = 0.92
+soft_recognize_threshold = 0.65
+
+[security]
+session_ttl_hours = 720
+pow_default_difficulty_bits = 16
+pow_elevated_difficulty_bits = 20
+pow_elevated_trust_threshold = 70
+tarpit_trust_threshold = 40
+ban_trust_threshold = 15
+rate_limit_per_ip_per_min = 30
+rate_limit_per_session_per_min = 15
+
+[telegram]
+enabled = false
+session_db_path = "/var/lib/persona-chat-platform/data/telegram_session.sqlite"
+debounce_min_secs = 5
+debounce_max_secs = 8
+sleep_start_hour = 1
+sleep_end_hour = 8

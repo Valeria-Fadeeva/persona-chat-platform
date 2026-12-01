@@ -1,0 +1,311 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of persona-chat-platform; the full license text is in the LICENSE
+// file and at <https://gnu.org>.
+
+//! Загрузка и валидация `config.toml` для `persona-chat-platform`.
+//! Инвариант: все сетевые адреса задаются раздельно через `host`, `port` и `endpoint`.
+
+use std::{fs, path::Path};
+
+use chrono_tz::Tz;
+use serde::Deserialize;
+
+use crate::error::{CoreError, CoreResult};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    pub server: ServerConfig,
+    pub persona: PersonaConfig,
+    pub llm: LlmConfig,
+    pub memory: MemoryConfig,
+    pub identity_linker: IdentityLinkerConfig,
+    pub security: SecurityConfig,
+    pub telegram: TelegramConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind_host: String,
+    pub bind_port: u16,
+    pub public_origin: String,
+    pub database_path: String,
+    pub prompts_dir: String,
+    pub system_prompt_file: String,
+    pub max_body_bytes: usize,
+    pub max_message_chars: usize,
+    pub history_limit: i64,
+    pub debounce_window_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonaConfig {
+    pub name: String,
+    pub age: u8,
+    pub bio: String,
+    pub timezone: String,
+    pub location_label: String,
+    pub time_cache_bucket_minutes: u32,
+    pub tg_username: String,
+}
+
+impl PersonaConfig {
+    pub fn parsed_timezone(&self) -> CoreResult<Tz> {
+        self.timezone
+            .parse::<Tz>()
+            .map_err(|e| CoreError::Config(format!("неверная таймзона '{}': {e}", self.timezone)))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    pub host: String,
+    pub port: u16,
+    pub chat_endpoint: String,
+    pub models_endpoint: String,
+    pub model_name: String,
+    #[serde(default = "default_trust_tier_header")]
+    pub trust_tier_header: String,
+    #[serde(default = "default_trust_tier_value")]
+    pub trust_tier_value: String,
+    pub request_timeout_secs: u64,
+    pub max_concurrent_slots: usize,
+    pub thinking_word_threshold: usize,
+    pub thinking_budget_tokens: u32,
+    pub preserve_thinking_window: usize,
+    pub fast_max_tokens: u32,
+    pub thoughtful_max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub min_p: f32,
+    pub dry_multiplier: f32,
+    pub bubble_merge_max_chars: usize,
+    pub bubble_merge_max_words: usize,
+    pub max_bubbles_per_turn: usize,
+    pub typing_ms_per_char: u64,
+    pub typing_jitter_min_ms: u64,
+    pub typing_jitter_max_ms: u64,
+    pub typing_clamp_min_ms: u64,
+    pub typing_clamp_max_ms: u64,
+}
+
+fn default_trust_tier_header() -> String {
+    "X-Trust-Tier".into()
+}
+
+fn default_trust_tier_value() -> String {
+    "untrusted_persona".into()
+}
+
+impl LlmConfig {
+    pub fn chat_url(&self) -> String {
+        format!("http://{}:{}{}", self.host, self.port, self.chat_endpoint)
+    }
+
+    pub fn models_url(&self) -> String {
+        format!("http://{}:{}{}", self.host, self.port, self.models_endpoint)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    pub hindsight: HindsightConfig,
+    pub bge: BgeConfig,
+    pub qdrant: QdrantConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HindsightConfig {
+    pub host: String,
+    pub port: u16,
+    pub banks_endpoint: String,
+    pub retain_endpoint: String,
+    pub recall_endpoint: String,
+    pub bank_id: String,
+    pub language: String,
+    pub backfill_batch_size: usize,
+}
+
+impl HindsightConfig {
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
+    }
+
+    pub fn bank_url(&self) -> String {
+        format!(
+            "{}{}/{}",
+            self.base_url(),
+            self.banks_endpoint,
+            self.bank_id
+        )
+    }
+
+    pub fn retain_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.retain_endpoint)
+    }
+
+    pub fn recall_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.recall_endpoint)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BgeConfig {
+    pub host: String,
+    pub port: u16,
+    pub embeddings_endpoint: String,
+    pub model_name: String,
+    pub vector_dim: usize,
+}
+
+impl BgeConfig {
+    pub fn embeddings_url(&self) -> String {
+        format!(
+            "http://{}:{}{}",
+            self.host, self.port, self.embeddings_endpoint
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QdrantConfig {
+    pub host: String,
+    pub http_port: u16,
+    pub grpc_port: u16,
+    pub collections_endpoint: String,
+    pub collection_name: String,
+    pub hnsw_m: u32,
+    pub hnsw_ef_construct: u32,
+    pub hnsw_ef_search: u32,
+    pub quantization_quantile: f32,
+    pub oversampling: f32,
+}
+
+impl QdrantConfig {
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.http_port)
+    }
+
+    pub fn collection_url(&self) -> String {
+        format!(
+            "{}{}/{}",
+            self.base_url(),
+            self.collections_endpoint,
+            self.collection_name
+        )
+    }
+
+    pub fn index_url(&self) -> String {
+        format!("{}/index?wait=true", self.collection_url())
+    }
+
+    pub fn points_url(&self) -> String {
+        format!("{}/points?wait=true", self.collection_url())
+    }
+
+    pub fn search_url(&self) -> String {
+        format!("{}/points/search", self.collection_url())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityLinkerConfig {
+    pub invite_code_ttl_hours: i64,
+    pub pattern_match_lookback_days: i64,
+    pub auto_link_threshold: f32,
+    pub soft_recognize_threshold: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    pub session_ttl_hours: i64,
+    pub pow_default_difficulty_bits: u8,
+    pub pow_elevated_difficulty_bits: u8,
+    pub pow_elevated_trust_threshold: i32,
+    pub tarpit_trust_threshold: i32,
+    pub ban_trust_threshold: i32,
+    pub rate_limit_per_ip_per_min: u32,
+    pub rate_limit_per_session_per_min: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    pub enabled: bool,
+    pub session_db_path: String,
+    pub debounce_min_secs: u64,
+    pub debounce_max_secs: u64,
+    pub sleep_start_hour: u32,
+    pub sleep_end_hour: u32,
+}
+
+impl AppConfig {
+    pub fn load(path: &Path) -> CoreResult<Self> {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            CoreError::Config(format!("не удалось прочитать '{}': {e}", path.display()))
+        })?;
+        let cfg: Self = toml::from_str(&raw)
+            .map_err(|e| CoreError::Config(format!("ошибка синтаксиса TOML: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.server.bind_port == 0 || self.llm.port == 0 {
+            return Err(CoreError::Config("порт не может быть равен 0".into()));
+        }
+        if !self.llm.chat_endpoint.starts_with('/') || !self.llm.models_endpoint.starts_with('/') {
+            return Err(CoreError::Config(
+                "endpoint LLM должен начинаться с '/'".into(),
+            ));
+        }
+        if self.llm.model_name.trim().eq_ignore_ascii_case("auto") {
+            return Err(CoreError::Config(
+                "инвариант безопасности: запрещено использовать model_name = 'auto'".into(),
+            ));
+        }
+        self.persona.parsed_timezone()?;
+        if self.persona.time_cache_bucket_minutes == 0 {
+            return Err(CoreError::Config(
+                "time_cache_bucket_minutes должен быть > 0".into(),
+            ));
+        }
+        if self.memory.bge.vector_dim == 0 {
+            return Err(CoreError::Config("vector_dim должен быть > 0".into()));
+        }
+        if self.identity_linker.auto_link_threshold < 0.90 {
+            return Err(CoreError::Config(
+                "auto_link_threshold должен быть >= 0.90 для защиты от захвата профиля".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_loads_and_validates() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+        let cfg = AppConfig::load(&path).expect("config.example.toml должен валидироваться");
+        assert_eq!(cfg.llm.host, "127.0.0.1");
+        assert_eq!(cfg.llm.port, 11440);
+        assert_eq!(cfg.llm.chat_endpoint, "/v1/chat/completions");
+        assert!(cfg.llm.chat_url().ends_with("/v1/chat/completions"));
+        assert_eq!(cfg.memory.bge.vector_dim, 1024);
+        assert!(cfg.identity_linker.auto_link_threshold >= 0.92);
+    }
+}

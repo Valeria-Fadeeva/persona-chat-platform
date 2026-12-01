@@ -1,0 +1,48 @@
+[Unit]
+Description=Persona Chat Platform Web & Orchestrator Service (AGPL-3.0-or-later)
+Documentation=https://melawy.ru
+After=network-online.target ai-gateway.service
+Wants=network-online.target
+
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=persona
+Group=persona
+WorkingDirectory=/var/lib/persona-chat-platform
+ExecStart=/usr/bin/persona-web --config /etc/persona-chat-platform/config.toml serve
+Restart=always
+RestartSec=3s
+
+Environment="RUST_LOG=info,persona_core=debug,persona_security=info"
+
+# Изоляция процесса и защита периметра (Systemd Sandboxing)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Запись разрешена строго в Btrfs nocow (+C) каталог базы данных и логов
+ReadWritePaths=/var/lib/persona-chat-platform/data /var/log/persona-chat-platform
+ReadOnlyPaths=/etc/persona-chat-platform
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

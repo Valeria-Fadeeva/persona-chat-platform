@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{PERSONA_NAME}} — Личный чат</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div id="landing-view" class="screen active">
+    <div class="profile-card">
+      <div class="avatar-circle">
+        <span>{{PERSONA_LETTER}}</span>
+        <img src="/assets/avatar.png" alt="{{PERSONA_NAME}}" class="avatar-img" />
+      </div>
+      <div class="status-badge"><span class="dot"></span> в сети</div>
+      <h1 id="persona-name">{{PERSONA_NAME}}</h1>
+      <p id="persona-bio" class="bio">{{PERSONA_BIO}}</p>
+      <input type="text" id="hp-field" name="website" autocomplete="off" tabindex="-1" class="hp-hidden" />
+      <button id="start-chat-btn" class="primary-btn">Написать сообщение</button>
+      <div id="pow-status" class="pow-hint"></div>
+    </div>
+  </div>
+
+  <div id="chat-view" class="screen">
+    <header class="tg-header">
+      <div class="tg-peer">
+        <div class="avatar-small">
+          <span id="header-avatar-letter">{{PERSONA_LETTER}}</span>
+          <img src="/assets/avatar.png" alt="{{PERSONA_NAME}}" class="avatar-img" />
+        </div>
+        <div>
+          <div class="peer-name" id="chat-persona-name">{{PERSONA_NAME}}</div>
+          <div class="peer-status" id="peer-status">в сети</div>
+        </div>
+      </div>
+      <button id="tg-link-btn" class="tg-btn">Перейти в Telegram</button>
+    </header>
+
+    <main id="messages-list" class="messages-list"></main>
+
+    <div id="reply-bar" class="reply-bar hidden">
+      <div class="reply-bar-line"></div>
+      <div class="reply-bar-content">
+        <div id="reply-bar-author" class="reply-author"></div>
+        <div id="reply-bar-text" class="reply-snippet"></div>
+      </div>
+      <button id="cancel-reply-btn" class="icon-btn" title="Отменить">×</button>
+    </div>
+
+    <div id="sticker-panel" class="sticker-panel hidden">
+      <button class="sticker-item" data-sticker="😊">😊</button>
+      <button class="sticker-item" data-sticker="🤗">🤗</button>
+      <button class="sticker-item" data-sticker="😂">😂</button>
+      <button class="sticker-item" data-sticker="🥺">🥺</button>
+      <button class="sticker-item" data-sticker="❤️">❤️</button>
+      <button class="sticker-item" data-sticker="☕">☕</button>
+      <button class="sticker-item" data-sticker="🌙">🌙</button>
+      <button class="sticker-item" data-sticker="✨">✨</button>
+    </div>
+
+    <footer class="tg-composer">
+      <button id="toggle-stickers-btn" class="icon-btn" title="Смайлики">☺</button>
+      <textarea id="msg-input" rows="1" maxlength="1000" placeholder="Сообщение..."></textarea>
+      <button id="send-btn" class="send-btn" title="Отправить">➤</button>
+    </footer>
+  </div>
+
+  <div id="tg-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3>Продолжить в Telegram</h3>
+      <p>Отправь этот одноразовый код в Telegram, чтобы я сразу узнала тебя и помнила наш разговор:</p>
+      <div id="tg-code-box" class="code-box">TG-XXXX-XXXX</div>
+      <div class="modal-actions">
+        <button id="copy-tg-code-btn" class="secondary-btn">Скопировать код</button>
+        <a id="open-tg-link" href="#" class="primary-btn">Открыть Telegram</a>
+      </div>
+      <button id="close-modal-btn" class="close-link">Закрыть</button>
+    </div>
+  </div>
+
+  <div id="profile-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="avatar-circle">
+        <span id="modal-avatar-letter">{{PERSONA_LETTER}}</span>
+        <img src="/assets/avatar.png" alt="{{PERSONA_NAME}}" class="avatar-img" />
+      </div>
+      <div class="status-badge"><span class="dot"></span> в сети</div>
+      <h3 id="modal-persona-title">{{PERSONA_NAME}}, {{PERSONA_AGE}}</h3>
+      <div id="modal-persona-location" class="profile-location">{{PERSONA_LOCATION}}</div>
+      <p id="modal-persona-bio" class="bio">{{PERSONA_BIO}}</p>
+      <div class="modal-actions">
+        <button id="profile-to-tg-btn" class="secondary-btn">Перейти в Telegram</button>
+        <button id="close-profile-btn" class="primary-btn">Вернуться в чат</button>
+      </div>
+    </div>
+  </div>
+
+  <script nonce="{{CSP_NONCE}}" src="/assets/app.js"></script>
+</body>
+</html>

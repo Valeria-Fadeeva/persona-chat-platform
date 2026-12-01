@@ -1,0 +1,120 @@
+[Unit]
+Description=Llama.cpp Server for WaifuGemma4 26B A4B v1 (i1-Q4_K_M, No-Thinking): port 11441 [System Unit - Zen 3 128GB + RDNA 4]
+Wants=network-online.target
+After=network.target network-online.target
+
+# Ограничение на бесконечный цикл перезапусков (защита от "петли")
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+# Время жизни 3 часа
+#RuntimeMaxSec=10800
+# Если процесс не отвечает на запросы systemd или завис в D-state дольше 60 сек — завершить
+TimeoutStopSec=60
+
+# Системный юнит запускается от имени пользователя lera (убедитесь, что lera в группах video и render)
+User=lera
+Group=lera
+
+# === ОКРУЖЕНИЕ ROCm / HIP ДЛЯ RDNA 4 (RX 9070 XT / gfx1201) ===
+Environment="AMD_LOG_LEVEL=0"
+Environment="ROCM_PATH=/opt/rocm"
+Environment="HIP_PATH=/opt/rocm"
+
+# Путь к библиотекам сборки (локальная сборка в /usr/lib или официальный пакет в /usr/lib/llama.cpp)
+Environment="LD_LIBRARY_PATH=/usr/lib/llama.cpp:/opt/rocm/lib"
+Environment="PATH=/usr/lib/llama.cpp:/opt/rocm/bin:/usr/local/bin:/usr/bin:/bin"
+
+Environment="HIP_PLATFORM=amd"
+Environment="HIP_VISIBLE_DEVICES=0"
+
+# Критический флаг: отключает несовместимую ротацию KV-кэша для qwen4exp. ставить только для внешнего драфтера
+# on ROCm < 7.13 add: GGML_CUDA_DISABLE_GRAPHS=1 (rocPRIM capture guard, see #26592)
+# Environment="GGML_CUDA_DISABLE_GRAPHS=1"
+
+Environment="GGML_VK_FORCE_MAX_ALLOCATION_SIZE=4294967296"
+
+# Стратегия аллокатора и SDMA (асинхронная перекачка экспертов PCIe 4.0 без нагрузки на шейдеры GPU)
+Environment="ROCM_ALLOCATOR_STRATEGY=2"
+Environment="HSA_ENABLE_SDMA=1"
+
+# Ограничивает предвыделение памяти в rocBLAS (экономит VRAM)
+Environment="ROCBLAS_TENSILE_WARMUP=0"
+
+# === ОПТИМИЗАЦИЯ CPU / OpenMP ПОД RYZEN 7 5700X (Единый CCX Zen 3 + 128 ГБ DDR4-3600) ===
+Environment="OMP_NUM_THREADS=8"
+Environment="OMP_PROC_BIND=close"
+Environment="OMP_PLACES=cores"
+Environment="OMP_WAIT_POLICY=PASSIVE"
+
+# Укажите точный путь к папке, где лежит эта модель
+WorkingDirectory=/development/llama/models/mradermacher/WaifuGemma4-26b-a4b-v1-i1/
+
+# Защита от вытеснения контекста в своп и расширение лимитов дескрипторов
+LimitMEMLOCK=infinity
+# Больше открытых файлов
+LimitNOFILE=65536
+# Режим БЕЗ мышления (канонический режим GRPO HiWaifu Arena: мгновенный живой ответ)
+ExecStart=/usr/bin/llama-server \
+  --model WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf \
+  --mmproj WaifuGemma4-26b-a4b-v1.mmproj-f16.gguf \
+  --no-mmproj-offload \
+  --jinja \
+  --no-skip-chat-parsing \
+  --reasoning off \
+  --reasoning-budget 0 \
+  --parallel 4 \
+  --ctx-size 131072 \
+  --no-context-shift \
+  --cont-batching \
+  --kv-unified \
+  --cache-prompt \
+  --cache-ram 0 \
+  --no-cache-idle-slots \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --flash-attn on \
+  --host 0.0.0.0 \
+  --port 11441 \
+  --reuse-port \
+  --threads 8 \
+  --threads-batch 8 \
+  --cpu-range 8-15 \
+  --cpu-strict 1 \
+  --cpu-range-batch 8-15 \
+  --cpu-strict-batch 1 \
+  --batch-size 2048 \
+  --ubatch-size 512 \
+  --load-mode mmap \
+  --lazy-mode on \
+  --fit off \
+  --cpu-moe \
+  -ot "(token_embd|output).weight=CPU" \
+  --temp 0.90 \
+  --top-k 64 \
+  --top-p 0.95 \
+  --min-p 0.00 \
+  --repeat-last-n 512 \
+  --repeat-penalty 1.00 \
+  --presence-penalty 0.0 \
+  --dry-multiplier 0.8 \
+  --dry-base 1.75 \
+  --dry-allowed-length 4 \
+  --dry-penalty-last-n 4096
+
+# --image-min-tokens 1024 \
+# --chat-template-file /development/llama/models/gemma-chat_template.jinja \
+# --chat-template-kwargs '{"reasoning_effort": "none","enable_thinking": false}' \
+
+Restart=always
+RestartSec=10s
+Nice=10
+
+# Лимиты подтянуты под максимальный жор (модель ~17ГБ + сжатый KV-кэш ~20ГБ + накладные расходы)
+MemoryHigh=115G
+MemoryMax=125G
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
