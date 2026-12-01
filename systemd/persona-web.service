@@ -17,6 +17,7 @@ Restart=always
 RestartSec=3s
 
 Environment="RUST_LOG=info,persona_core=debug,persona_security=info"
+EnvironmentFile=-/etc/persona-chat-platform/secrets.env
 
 # Изоляция процесса и защита периметра (Systemd Sandboxing)
 NoNewPrivileges=yes

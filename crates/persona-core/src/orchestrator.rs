@@ -83,6 +83,35 @@ impl ChatOrchestrator {
         Ok(std::fs::read_to_string(&self.prompt_path)?)
     }
 
+    pub fn contains_sensitive_secret(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("-----begin ") && lower.contains("private key-----") {
+            return true;
+        }
+        for prefix in ["sk-", "ghp_", "github_pat_", "mlw-", "eyjhbgci"] {
+            if lower.contains(prefix) {
+                return true;
+            }
+        }
+        // Проверка формата токена Telegram Bot API: <8-10 цифр>:<35 символов>
+        for token in text.split_whitespace() {
+            let clean = token.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != ':' && c != '_' && c != '-'
+            });
+            if let Some((id_part, secret_part)) = clean.split_once(':')
+                && (8..=10).contains(&id_part.len())
+                && id_part.chars().all(|c| c.is_ascii_digit())
+                && secret_part.len() >= 30
+                && secret_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Обработать один ход диалога (из Web или Telegram) от получения реплики до записи ответа.
     pub async fn process_turn(&self, turn: IncomingTurn) -> CoreResult<TurnResponse> {
         let (mut user, mut person, _is_new) = get_or_create_user(
@@ -269,11 +298,13 @@ impl ChatOrchestrator {
             });
         }
 
-        // 8. Memory Write Guard: в Hindsight и Qdrant пишем только проверенные реплики
+        // 8. Memory Write Guard: в Hindsight и Qdrant пишем только проверенные реплики без секретов
         let full_reply = generated.bubbles.join(" ");
         if turn.passed_input_guard
             && user.trust_score >= self.cfg.security.pow_elevated_trust_threshold
             && !full_reply.trim().is_empty()
+            && !Self::contains_sensitive_secret(&turn.text)
+            && !Self::contains_sensitive_secret(&full_reply)
         {
             self.memory.enqueue_retain(RetainTask {
                 person_id: person.id.clone(),

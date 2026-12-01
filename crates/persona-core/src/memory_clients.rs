@@ -38,15 +38,11 @@ impl BgeClient {
             "model": self.cfg.model_name,
             "input": text,
         });
-        let resp: Value = self
-            .http
-            .post(self.cfg.embeddings_url())
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let mut req = self.http.post(self.cfg.embeddings_url()).json(&body);
+        if let Some(api_key) = self.cfg.resolve_api_key() {
+            req = req.bearer_auth(api_key);
+        }
+        let resp: Value = req.send().await?.error_for_status()?.json().await?;
 
         let vec_vals = resp
             .get("data")

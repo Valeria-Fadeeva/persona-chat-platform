@@ -259,15 +259,16 @@ impl LlmClient {
             payload["reasoning_budget"] = budget;
         }
 
-        let resp = self
+        let mut req = self
             .http
             .post(self.cfg.chat_url())
             .header(&self.cfg.trust_tier_header, &self.cfg.trust_tier_value)
             .header("X-Session-Id", person_id)
-            .json(&payload)
-            .send()
-            .await?
-            .error_for_status()?;
+            .json(&payload);
+        if let Some(api_key) = self.cfg.resolve_api_key() {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = req.send().await?.error_for_status()?;
 
         let body: Value = resp.json().await?;
         let content = body

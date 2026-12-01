@@ -34,6 +34,7 @@ trust_tier_header = "X-Trust-Tier"
 trust_tier_value = "untrusted_persona"
 request_timeout_secs = 45
 max_concurrent_slots = 2
+api_key_env = "AI_GW_KEY_PERSONA"
 
 # Параметры гибридного маршрутизатора мышления (Per-Request Routing)
 thinking_word_threshold = 15
@@ -71,10 +72,11 @@ backfill_batch_size = 10
 
 [memory.bge]
 host = "127.0.0.1"
-port = 8081
+port = 11440
 embeddings_endpoint = "/v1/embeddings"
 model_name = "bge-large-en-v1.5-f16.gguf"
 vector_dim = 1024
+api_key_env = "AI_GW_KEY_INTERNAL"
 
 [memory.qdrant]
 host = "127.0.0.1"

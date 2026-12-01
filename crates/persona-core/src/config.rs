@@ -72,6 +72,8 @@ pub struct LlmConfig {
     pub trust_tier_header: String,
     #[serde(default = "default_trust_tier_value")]
     pub trust_tier_value: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
     pub request_timeout_secs: u64,
     pub max_concurrent_slots: usize,
     pub thinking_word_threshold: usize,
@@ -109,6 +111,17 @@ impl LlmConfig {
 
     pub fn models_url(&self) -> String {
         format!("http://{}:{}{}", self.host, self.port, self.models_endpoint)
+    }
+
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let env_name = self.api_key_env.as_deref()?.trim();
+        if env_name.is_empty() {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 }
 
@@ -164,6 +177,8 @@ pub struct BgeConfig {
     pub embeddings_endpoint: String,
     pub model_name: String,
     pub vector_dim: usize,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 impl BgeConfig {
@@ -172,6 +187,17 @@ impl BgeConfig {
             "http://{}:{}{}",
             self.host, self.port, self.embeddings_endpoint
         )
+    }
+
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let env_name = self.api_key_env.as_deref()?.trim();
+        if env_name.is_empty() {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 }
 
