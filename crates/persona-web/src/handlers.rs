@@ -194,6 +194,7 @@ pub async fn get_history(
     let msgs = fetch_recent_messages(&st.pool, &sess.person_id, st.cfg.server.history_limit)
         .await
         .map_err(|e| web_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let csrf_token = issue_csrf_token(&st.security.hmac_secret, &sess.session_id);
 
     Ok(attach_security_headers(
         Json(json!({
@@ -201,6 +202,8 @@ pub async fn get_history(
             "persona_age": st.cfg.persona.age,
             "persona_location": st.cfg.persona.location_label,
             "persona_bio": st.cfg.persona.bio,
+            "person_id": sess.person_id,
+            "csrf_token": csrf_token,
             "messages": msgs,
         }))
         .into_response(),

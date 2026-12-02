@@ -165,25 +165,15 @@
   }
 
   async function enterChat() {
-    $("landing-view").classList.remove("active");
-    $("chat-view").classList.add("active");
     const histRes = await fetch("/api/v1/history");
     if (histRes.ok) {
       const hist = await histRes.json();
-      const pName = hist.persona_name || "Алиса";
-      const firstLetter = pName.trim().charAt(0).toUpperCase() || "А";
-      $("chat-persona-name").textContent = pName;
-      if ($("header-avatar-letter")) $("header-avatar-letter").textContent = firstLetter;
-      if ($("modal-avatar-letter")) $("modal-avatar-letter").textContent = firstLetter;
-      if ($("modal-persona-title")) {
-        $("modal-persona-title").textContent = hist.persona_age ? `${pName}, ${hist.persona_age}` : pName;
-      }
-      if ($("modal-persona-location")) $("modal-persona-location").textContent = hist.persona_location || "";
-      if ($("modal-persona-bio")) $("modal-persona-bio").textContent = hist.persona_bio || "";
-      $("messages-list").innerHTML = "";
-      (hist.messages || []).forEach((m) => appendBubble(m, false));
+      await hydrateChatFromHistory(hist);
+    } else {
+      $("landing-view").classList.remove("active");
+      $("chat-view").classList.add("active");
+      connectWs();
     }
-    connectWs();
   }
 
   $("start-chat-btn").addEventListener("click", async () => {
@@ -283,6 +273,37 @@
       $("tg-modal").classList.remove("hidden");
     }
   });
+
   $("copy-tg-code-btn").addEventListener("click", () => navigator.clipboard.writeText($("tg-code-box").textContent));
   $("close-modal-btn").addEventListener("click", () => $("tg-modal").classList.add("hidden"));
+
+  async function hydrateChatFromHistory(hist) {
+    if (hist.csrf_token) csrfToken = hist.csrf_token;
+    const pName = hist.persona_name || "Алиса";
+    const firstLetter = pName.trim().charAt(0).toUpperCase() || "А";
+    $("chat-persona-name").textContent = pName;
+    if ($("header-avatar-letter")) $("header-avatar-letter").textContent = firstLetter;
+    if ($("modal-avatar-letter")) $("modal-avatar-letter").textContent = firstLetter;
+    if ($("modal-persona-title")) {
+      $("modal-persona-title").textContent = hist.persona_age ? `${pName}, ${hist.persona_age}` : pName;
+    }
+    if ($("modal-persona-location")) $("modal-persona-location").textContent = hist.persona_location || "";
+    if ($("modal-persona-bio")) $("modal-persona-bio").textContent = hist.persona_bio || "";
+    $("messages-list").innerHTML = "";
+    (hist.messages || []).forEach((m) => appendBubble(m, false));
+    $("landing-view").classList.remove("active");
+    $("chat-view").classList.add("active");
+    connectWs();
+  }
+
+  (async () => {
+    try {
+      const probe = await fetch("/api/v1/history");
+      if (probe.ok) {
+        const hist = await probe.json();
+        await hydrateChatFromHistory(hist);
+      }
+    } catch {}
+  })();
+
 })();
