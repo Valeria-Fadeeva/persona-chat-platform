@@ -238,6 +238,19 @@
     input.setSelectionRange(pos, pos);
   }
 
+  if (window.visualViewport) {
+    const syncViewportHeight = () => {
+      const chat = $("chat-view");
+      if (!chat || !chat.classList.contains("active")) return;
+      chat.style.height = `${window.visualViewport.height}px`;
+      window.scrollTo(0, 0);
+      const list = $("messages-list");
+      if (list) list.scrollTop = list.scrollHeight;
+    };
+    window.visualViewport.addEventListener("resize", syncViewportHeight);
+    window.visualViewport.addEventListener("scroll", syncViewportHeight);
+  }
+
   $("send-btn").addEventListener("click", sendCurrentMessage);
   $("msg-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendCurrentMessage(); }
