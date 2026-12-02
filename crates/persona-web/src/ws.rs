@@ -74,6 +74,15 @@ async fn handle_socket(
     let ip_hash = hash_str_blake3(&peer.ip().to_string());
     let debounce = Duration::from_millis(st.cfg.server.debounce_window_ms.min(6000));
 
+    let external_user_id: String =
+        sqlx::query_scalar("SELECT external_id FROM users WHERE id = ?1")
+            .bind(&sess.user_id)
+            .fetch_optional(&st.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| sess.user_id.clone());
+
     while let Some(Ok(msg)) = socket.recv().await {
         let Message::Text(raw_txt) = msg else {
             if matches!(msg, Message::Close(_)) {
@@ -189,7 +198,7 @@ async fn handle_socket(
 
         let turn = IncomingTurn {
             channel: ChannelKind::Web,
-            external_user_id: sess.user_id.clone(),
+            external_user_id: external_user_id.clone(),
             tg_username: None,
             display_name: None,
             external_msg_id: None,
