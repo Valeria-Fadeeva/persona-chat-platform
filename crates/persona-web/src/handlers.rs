@@ -68,6 +68,10 @@ pub async fn index_page(State(st): State<Arc<WebState>>) -> Response {
     resp
 }
 
+pub async fn favicon() -> Response {
+    serve_embedded_file("avatar.png")
+}
+
 pub async fn static_asset(Path(path): Path<String>) -> Response {
     let clean = path.trim_start_matches('/');
     if clean.contains("..") {

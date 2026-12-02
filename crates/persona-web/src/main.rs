@@ -119,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/", get(handlers::index_page))
+        .route("/favicon.ico", get(handlers::favicon))
         .route("/assets/{*path}", get(handlers::static_asset))
         .route(
             "/api/v1/session/challenge",
