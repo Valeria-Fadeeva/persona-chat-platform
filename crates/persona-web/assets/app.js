@@ -131,9 +131,11 @@
   }
 
   function connectWs() {
+    if (ws && ws.readyState <= WebSocket.OPEN) return;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${location.host}/ws/chat`);
-    ws.onmessage = (ev) => {
+    const socket = new WebSocket(`${proto}//${location.host}/ws/chat`);
+    ws = socket;
+    socket.onmessage = (ev) => {
       const data = JSON.parse(ev.data);
       if (data.type === "typing") {
         $("peer-status").textContent = data.active ? "печатает..." : "в сети";
@@ -161,7 +163,10 @@
         alert(data.message);
       }
     };
-    ws.onclose = () => setTimeout(connectWs, 2500);
+    socket.onclose = () => {
+      if (ws === socket) ws = null;
+      setTimeout(connectWs, 2500);
+    };
   }
 
   async function enterChat() {
@@ -295,6 +300,44 @@
     $("chat-view").classList.add("active");
     connectWs();
   }
+
+  $("gen-device-code-btn").addEventListener("click", async () => {
+    const res = await fetch("/api/v1/device-link/create", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+    });
+    const box = $("device-code-display");
+    if (res.ok) {
+      const data = await res.json();
+      box.textContent = data.link_code;
+      box.title = `Действует до ${data.expires_at}`;
+      box.classList.remove("hidden");
+    } else {
+      const err = await res.json().catch(() => ({}));
+      box.classList.add("hidden");
+      alert(err.error || "Не удалось создать код");
+    }
+  });
+
+  $("claim-device-code-btn").addEventListener("click", async () => {
+    const code = $("device-code-input").value.trim();
+    if (!code) return;
+    const res = await fetch("/api/v1/device-link/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+      body: JSON.stringify({ code }),
+    });
+    if (res.ok) {
+      $("profile-modal").classList.add("hidden");
+      const histRes = await fetch("/api/v1/history");
+      if (histRes.ok) {
+        await hydrateChatFromHistory(await histRes.json());
+      }
+    } else {
+      const err = await res.json().catch(() => ({}));
+      alert(err.error || "Не удалось привязать устройство");
+    }
+  });
 
   (async () => {
     try {

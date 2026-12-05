@@ -68,6 +68,10 @@ pub struct LlmConfig {
     pub chat_endpoint: String,
     pub models_endpoint: String,
     pub model_name: String,
+    #[serde(default = "default_slot_ctx_tokens")]
+    pub slot_ctx_tokens: usize,
+    #[serde(default = "default_compaction_threshold_ratio")]
+    pub compaction_threshold_ratio: f32,
     #[serde(default = "default_trust_tier_header")]
     pub trust_tier_header: String,
     #[serde(default = "default_trust_tier_value")]
@@ -102,6 +106,14 @@ fn default_trust_tier_header() -> String {
 
 fn default_trust_tier_value() -> String {
     "untrusted_persona".into()
+}
+
+fn default_slot_ctx_tokens() -> usize {
+    8192
+}
+
+fn default_compaction_threshold_ratio() -> f32 {
+    0.75
 }
 
 impl LlmConfig {
@@ -301,6 +313,15 @@ impl AppConfig {
                 "инвариант безопасности: запрещено использовать model_name = 'auto'".into(),
             ));
         }
+        if self.llm.slot_ctx_tokens == 0 {
+            return Err(CoreError::Config("slot_ctx_tokens должен быть > 0".into()));
+        }
+        let ratio = self.llm.compaction_threshold_ratio;
+        if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+            return Err(CoreError::Config(
+                "compaction_threshold_ratio должен быть в диапазоне (0..=1]".into(),
+            ));
+        }
         self.persona.parsed_timezone()?;
         if self.persona.time_cache_bucket_minutes == 0 {
             return Err(CoreError::Config(
@@ -323,15 +344,54 @@ impl AppConfig {
 mod tests {
     use super::*;
 
+    fn example_path() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml")
+    }
+
     #[test]
     fn example_config_loads_and_validates() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-        let cfg = AppConfig::load(&path).expect("config.example.toml должен валидироваться");
+        let cfg =
+            AppConfig::load(&example_path()).expect("config.example.toml должен валидироваться");
         assert_eq!(cfg.llm.host, "127.0.0.1");
         assert_eq!(cfg.llm.port, 11440);
         assert_eq!(cfg.llm.chat_endpoint, "/v1/chat/completions");
         assert!(cfg.llm.chat_url().ends_with("/v1/chat/completions"));
+        assert_eq!(cfg.llm.slot_ctx_tokens, 8192);
+        assert!((cfg.llm.compaction_threshold_ratio - 0.75).abs() < f32::EPSILON);
         assert_eq!(cfg.memory.bge.vector_dim, 1024);
         assert!(cfg.identity_linker.auto_link_threshold >= 0.92);
+    }
+
+    #[test]
+    fn compaction_defaults_apply_when_fields_omitted() {
+        let raw = std::fs::read_to_string(example_path()).expect("read example config");
+        let stripped = raw
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("slot_ctx_tokens")
+                    && !trimmed.starts_with("compaction_threshold_ratio")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg: AppConfig = toml::from_str(&stripped).expect("parse config without new fields");
+        cfg.validate().expect("defaults must validate");
+        assert_eq!(cfg.llm.slot_ctx_tokens, 8192);
+        assert!((cfg.llm.compaction_threshold_ratio - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rejects_invalid_compaction_settings() {
+        let mut cfg = AppConfig::load(&example_path()).expect("load example config");
+        cfg.llm.slot_ctx_tokens = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.llm.slot_ctx_tokens = 8192;
+        for ratio in [0.0, 1.5, -0.1, f32::NAN] {
+            cfg.llm.compaction_threshold_ratio = ratio;
+            assert!(cfg.validate().is_err(), "ratio {ratio} должен отклоняться");
+        }
+        cfg.llm.compaction_threshold_ratio = 1.0;
+        assert!(cfg.validate().is_ok());
     }
 }

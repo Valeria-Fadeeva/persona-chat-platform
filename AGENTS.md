@@ -1,6 +1,6 @@
 # AGENTS.md — Инструкции и архитектурные границы для `persona-chat-platform`
 
-Этот файл определяет правила работы ИИ-агента (`Qwen 3.8 Flash Next` в среде `OMP`) при разделении проектов, работе с локальной инфраструктурой (`ai-gateway`, `Hindsight`, `Qdrant`, `BGE-large`) и разработке системы `persona-chat-platform`.
+Этот файл определяет правила работы ИИ-агента (с моделью `Qwen 3.8 Flash Next` либо `Qwen 4 Flash` либо `Hy 4 Flash` либо `DeepSeek v4.1 Flash 1017` в среде `OMP`) при разделении проектов, работе с локальной инфраструктурой (`ai-gateway`, `Hindsight`, `Qdrant`, `BGE-large`) и разработке системы `persona-chat-platform`.
 
 ---
 

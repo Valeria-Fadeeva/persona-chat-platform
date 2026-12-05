@@ -94,6 +94,14 @@
       <h3 id="modal-persona-title">{{PERSONA_NAME}}, {{PERSONA_AGE}}</h3>
       <div id="modal-persona-location" class="profile-location">{{PERSONA_LOCATION}}</div>
       <p id="modal-persona-bio" class="bio">{{PERSONA_BIO}}</p>
+      <div class="device-sync-box">
+        <button id="gen-device-code-btn" class="secondary-btn">Код для другого устройства</button>
+        <div id="device-code-display" class="code-box hidden">DEV-XXXX-XXXX</div>
+        <div class="device-claim-row">
+          <input type="text" id="device-code-input" maxlength="13" placeholder="Ввести DEV-XXXX-XXXX" />
+          <button id="claim-device-code-btn" class="secondary-btn">Связать</button>
+        </div>
+      </div>
       <div class="modal-actions">
         <button id="profile-to-tg-btn" class="secondary-btn">Перейти в Telegram</button>
         <button id="close-profile-btn" class="primary-btn">Вернуться в чат</button>

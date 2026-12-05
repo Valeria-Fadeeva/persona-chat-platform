@@ -30,6 +30,10 @@ port = 11440
 chat_endpoint = "/v1/chat/completions"
 models_endpoint = "/v1/models"
 model_name = "WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf"
+# Контекст одного слота llama.cpp для WaifuGemma4-26B-A4B (--ctx-size)
+slot_ctx_tokens = 8192
+# Компакция при достижении 75% слота (6144 токена при 8192)
+compaction_threshold_ratio = 0.75
 trust_tier_header = "X-Trust-Tier"
 trust_tier_value = "untrusted_persona"
 request_timeout_secs = 45

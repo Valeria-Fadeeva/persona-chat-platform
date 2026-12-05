@@ -128,6 +128,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/session/init", post(handlers::session_init))
         .route("/api/v1/history", get(handlers::get_history))
         .route("/api/v1/tg-link", post(handlers::create_tg_link))
+        .route(
+            "/api/v1/device-link/create",
+            post(handlers::create_device_link),
+        )
+        .route(
+            "/api/v1/device-link/claim",
+            post(handlers::claim_device_link),
+        )
         .route("/ws/chat", get(ws::ws_handler))
         .route("/health", get(handlers::health_check))
         .layer(DefaultBodyLimit::max(max_body))

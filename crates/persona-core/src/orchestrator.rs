@@ -6,7 +6,12 @@
 //! Единый оркестратор диалога (`ChatOrchestrator`), используемый и веб-интерфейсом
 //! (`persona-web`), и адаптером Telegram (`persona-tg`).
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqlitePool;
@@ -14,16 +19,103 @@ use sqlx::sqlite::SqlitePool;
 use crate::{
     config::AppConfig,
     db::{
-        ChannelKind, NewMessage, fetch_message_by_id, fetch_recent_messages, get_or_create_user,
-        insert_message, update_person_gender,
+        ChannelKind, MessageRecord, NewMessage, fetch_message_by_id, fetch_recent_messages,
+        get_or_create_user, insert_message, update_person_gender,
     },
     error::{CoreError, CoreResult},
     gender_detector::accumulate_gender,
     identity_linker::{LinkOutcome, extract_and_store_tg_handle, resolve_telegram_identity},
     llm_client::LlmClient,
     memory_clients::{MemoryHub, RetainTask},
+    text::truncate_chars,
     time_context::current_time_prompt_value,
 };
+
+use regex::Regex;
+
+/// Сколько последних реплик остаётся дословно при компакции контекста.
+const RECENT_MESSAGES_LIMIT: usize = 6;
+
+/// Потолок одной реплики истории и reasoning-следа в промпте (защита от копипасты и спама).
+const MAX_HISTORY_MESSAGE_CHARS: usize = 2_000;
+/// Сводка не должна сама съедать слот.
+const MAX_SUMMARY_CHARS: usize = 1_200;
+/// Память не должна раздувать системный промпт.
+const MAX_MEMORY_CONTEXT_CHARS: usize = 2_000;
+
+static DATA_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)data:([a-z0-9.+-]+/[a-z0-9.+-]+)?;base64,[A-Za-z0-9+/=\r\n]+").ok()
+});
+
+fn data_url_re() -> Option<&'static Regex> {
+    DATA_URL_RE.as_ref()
+}
+
+/// Заменить `data:<mime>;base64,...` на короткий текстовый якорь до записи в БД и промпт.
+fn anchor_media(text: &str) -> Cow<'_, str> {
+    let Some(re) = data_url_re() else {
+        return Cow::Borrowed(text);
+    };
+    if !re.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in re.find_iter(text) {
+        out.push_str(&text[last..found.start()]);
+        let mime = re
+            .captures(found.as_str())
+            .and_then(|c| c.get(1))
+            .map_or("", |m| m.as_str())
+            .to_ascii_lowercase();
+        let label = if mime.starts_with("image/") {
+            "Фото"
+        } else if mime.starts_with("audio/") {
+            "Голосовое"
+        } else if mime.starts_with("video/") {
+            "Видео"
+        } else {
+            "Файл"
+        };
+        out.push('[');
+        out.push_str(label);
+        if !mime.is_empty() {
+            out.push_str(": ");
+            out.push_str(&mime);
+        }
+        out.push(']');
+        last = found.end();
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
+/// Консервативная эвристика без внешнего токенайзера: ~3 символа на токен.
+fn estimate_tokens(text: &str) -> usize {
+    text.chars().count() / 3 + 1
+}
+
+fn estimate_history_tokens(history: &[MessageRecord]) -> usize {
+    history
+        .iter()
+        .map(|m| estimate_tokens(&m.content) + 4) // role/разделители
+        .sum()
+}
+
+/// Вернуть индекс, до которого историю нужно свернуть, если бюджет превышен.
+fn should_compact(
+    estimated_tokens: usize,
+    budget_tokens: usize,
+    history_len: usize,
+    keep_last: usize,
+) -> Option<usize> {
+    if estimated_tokens > budget_tokens && history_len > keep_last {
+        Some(history_len - keep_last)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct IncomingTurn {
@@ -123,6 +215,10 @@ impl ChatOrchestrator {
         )
         .await?;
 
+        // Сначала сворачиваем медиа, затем режем слишком длинный ввод по лимиту конфигурации.
+        let media_anchored = anchor_media(&turn.text);
+        let anchored_text = truncate_chars(&media_anchored, self.cfg.server.max_message_chars);
+
         if user.is_banned || user.trust_score < self.cfg.security.ban_trust_threshold {
             return Err(CoreError::UserBanned(
                 user.ban_reason.unwrap_or_else(|| "доступ ограничен".into()),
@@ -137,7 +233,7 @@ impl ChatOrchestrator {
                 &user.id,
                 &person.id,
                 turn.tg_username.as_deref(),
-                &turn.text,
+                anchored_text.as_ref(),
                 &self.cfg.identity_linker,
             )
             .await?
@@ -160,12 +256,20 @@ impl ChatOrchestrator {
         }
 
         // 2. Извлечение упомянутого @username и обновление детектора пола
-        let _ =
-            extract_and_store_tg_handle(&self.pool, &person.id, &user.id, turn.channel, &turn.text)
-                .await;
+        let _ = extract_and_store_tg_handle(
+            &self.pool,
+            &person.id,
+            &user.id,
+            turn.channel,
+            anchored_text.as_ref(),
+        )
+        .await;
 
-        let (new_gender, new_conf) =
-            accumulate_gender(person.detected_gender, person.gender_confidence, &turn.text);
+        let (new_gender, new_conf) = accumulate_gender(
+            person.detected_gender,
+            person.gender_confidence,
+            anchored_text.as_ref(),
+        );
         if new_gender != person.detected_gender
             || (new_conf - person.gender_confidence).abs() > 0.01
         {
@@ -185,7 +289,7 @@ impl ChatOrchestrator {
                 external_msg_id: turn.external_msg_id,
                 reply_to_message_id: turn.reply_to_message_id,
                 role: "user",
-                content: &turn.text,
+                content: anchored_text.as_ref(),
                 raw_llm_output: None,
                 reasoning_trace: None,
                 reasoning_mode: None,
@@ -196,7 +300,7 @@ impl ChatOrchestrator {
         .await?;
 
         // 4. Форматирование цитаты Reply (если пользователь ответил на конкретное сообщение)
-        let mut formatted_user_prompt = turn.text.clone();
+        let mut formatted_user_prompt = anchored_text.to_string();
         let mut has_reply_quote = false;
         if let Some(reply_id) = turn.reply_to_message_id
             && let Some(quoted) = fetch_message_by_id(&self.pool, &person.id, reply_id).await?
@@ -207,22 +311,27 @@ impl ChatOrchestrator {
             } else {
                 "Пользователь"
             };
-            let snippet: String = quoted.content.chars().take(140).collect();
+            let snippet: String = anchor_media(&quoted.content).chars().take(140).collect();
             formatted_user_prompt = format!(
                 "[Ответ на сообщение ({author}): «{snippet}»]\n{}",
-                turn.text
+                anchored_text.as_ref()
             );
         }
+
+        let prompt_char_cap = self.cfg.llm.slot_ctx_tokens.saturating_mul(3) / 2;
+        let user_prompt = truncate_chars(&formatted_user_prompt, prompt_char_cap).into_owned();
 
         // 5. Polyphonic Recall + сборка системного промпта (оптимизирована под KV-кэш)
         let (mut memory_context, has_open_commitment, memory_rich) = self
             .memory
-            .polyphonic_recall(&self.pool, &person.id, &turn.text)
+            .polyphonic_recall(&self.pool, &person.id, anchored_text.as_ref())
             .await;
         if let Some(hint) = soft_link_hint {
             memory_context.push('\n');
             memory_context.push_str(&hint);
         }
+
+        let memory_context = truncate_chars(&memory_context, MAX_MEMORY_CONTEXT_CHARS);
 
         let current_time = current_time_prompt_value(&self.cfg.persona)?;
         let template = self.load_system_prompt_template()?;
@@ -234,27 +343,72 @@ impl ChatOrchestrator {
             .replace("{{current_time}}", &current_time)
             .replace("{{memory_context}}", &memory_context);
 
-        let mut history = fetch_recent_messages(&self.pool, &person.id, 30).await?;
+        let mut history: Vec<MessageRecord> = fetch_recent_messages(&self.pool, &person.id, 30)
+            .await?
+            .into_iter()
+            .map(|mut m| {
+                if let Cow::Owned(anchored) = anchor_media(&m.content) {
+                    m.content = anchored;
+                }
+                if m.content.chars().count() > MAX_HISTORY_MESSAGE_CHARS {
+                    m.content = truncate_chars(&m.content, MAX_HISTORY_MESSAGE_CHARS).into_owned();
+                }
+                if let Some(trace) = m.reasoning_trace.as_mut()
+                    && trace.chars().count() > MAX_HISTORY_MESSAGE_CHARS
+                {
+                    *trace = truncate_chars(trace, MAX_HISTORY_MESSAGE_CHARS).into_owned();
+                }
+                m
+            })
+            .collect();
         if history.last().is_some_and(|m| m.id == user_msg_id) {
             history.pop();
         }
 
-        // 6. Генерация ответа через ai-gateway (:11440)
+        // 6. Оценка бюджета и компакция: последние реплики дословно, старые — в сводку.
         let mode = self.llm.select_mode(
-            &turn.text,
+            anchored_text.as_ref(),
             has_open_commitment,
             has_reply_quote,
             memory_rich,
         );
+        let budget = (self.cfg.llm.slot_ctx_tokens as f64
+            * f64::from(self.cfg.llm.compaction_threshold_ratio)) as usize;
+        let estimated = estimate_tokens(&system_prompt)
+            + estimate_tokens(&user_prompt)
+            + estimate_history_tokens(&history)
+            + 4;
+        let mut effective_history = history;
+        let mut context_summary: Option<String> = None;
+        if let Some(split_at) = should_compact(
+            estimated,
+            budget,
+            effective_history.len(),
+            RECENT_MESSAGES_LIMIT,
+        ) {
+            let older = effective_history[..split_at].to_vec();
+            let recent = effective_history.split_off(split_at);
+            match self.llm.summarize_context(&person.id, &older).await {
+                Ok(summary) if !summary.trim().is_empty() => {
+                    context_summary =
+                        Some(truncate_chars(&summary, MAX_SUMMARY_CHARS).into_owned());
+                }
+                Ok(_) => tracing::warn!("пустая сводка контекста: person {}", person.id),
+                Err(e) => tracing::warn!("компакция пропущена: {e}"),
+            }
+            effective_history = recent;
+        }
+
         let generated = self
             .llm
             .generate_reply(
                 &person.id,
                 &system_prompt,
-                &history,
-                &formatted_user_prompt,
+                &effective_history,
+                &user_prompt,
                 person.detected_gender,
                 mode,
+                context_summary.as_deref(),
             )
             .await?;
 
@@ -303,7 +457,8 @@ impl ChatOrchestrator {
         if turn.passed_input_guard
             && user.trust_score >= self.cfg.security.pow_elevated_trust_threshold
             && !full_reply.trim().is_empty()
-            && !Self::contains_sensitive_secret(&turn.text)
+            && !generated.degraded
+            && !Self::contains_sensitive_secret(anchored_text.as_ref())
             && !Self::contains_sensitive_secret(&full_reply)
         {
             self.memory.enqueue_retain(RetainTask {
@@ -311,7 +466,7 @@ impl ChatOrchestrator {
                 user_id: user.id.clone(),
                 channel: turn.channel.as_str().to_string(),
                 created_at_ts: turn.timestamp.timestamp(),
-                user_text: turn.text,
+                user_text: anchored_text.into_owned(),
                 assistant_text: full_reply,
             });
         }
@@ -322,5 +477,36 @@ impl ChatOrchestrator {
             user_message_id: user_msg_id,
             bubbles: out_bubbles,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_media_replaces_data_urls() {
+        let text =
+            "Смотри data:image/png;base64,iVBORw0KGgoAAA== и data:audio/ogg;base64,T2dnSw== готово";
+        let anchored = anchor_media(text);
+        assert!(anchored.contains("[Фото: image/png]"));
+        assert!(anchored.contains("[Голосовое: audio/ogg]"));
+        assert!(!anchored.contains("base64"));
+        assert!(matches!(anchor_media("обычный текст"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn estimate_tokens_scales_with_text() {
+        assert_eq!(estimate_tokens(""), 1);
+        assert_eq!(estimate_tokens(&"а".repeat(30)), 11);
+        assert!(estimate_tokens(&"а".repeat(90)) > estimate_tokens(&"а".repeat(30)));
+    }
+
+    #[test]
+    fn should_compact_respects_threshold_and_keep_last_six() {
+        assert_eq!(should_compact(100, 100, 10, 6), None);
+        assert_eq!(should_compact(101, 100, 10, 6), Some(4));
+        assert_eq!(should_compact(200, 100, 4, 6), None);
+        assert_eq!(should_compact(200, 100, 8, 6), Some(2));
     }
 }

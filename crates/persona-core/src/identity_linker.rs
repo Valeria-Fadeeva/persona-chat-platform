@@ -22,6 +22,7 @@ use crate::{
 };
 
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const DEV_CODE_PREFIX: &str = "DEV-";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkCodeResponse {
@@ -67,6 +68,42 @@ pub fn generate_invite_code_str() -> String {
 pub fn extract_invite_code(text: &str) -> Option<String> {
     let re = Regex::new(r"(?i)\bTG-[A-Z0-9]{4}-[A-Z0-9]{4}\b").ok()?;
     re.find(text).map(|m| m.as_str().to_ascii_uppercase())
+}
+
+/// Сгенерировать криптографический код `DEV-XXXX-XXXX` для связки браузерных устройств.
+fn generate_device_code_str() -> String {
+    let mut rng = rand::rng();
+    let mut code = String::with_capacity(13);
+    code.push_str(DEV_CODE_PREFIX);
+    for part in 0..2 {
+        if part == 1 {
+            code.push('-');
+        }
+        for _ in 0..4 {
+            let idx = rng.random_range(0..CODE_ALPHABET.len());
+            code.push(CODE_ALPHABET[idx] as char);
+        }
+    }
+    code
+}
+
+/// Канонизировать и строго проверить код `DEV-XXXX-XXXX` (алфавит без I/O/0/1).
+fn parse_device_code(raw_code: &str) -> CoreResult<String> {
+    let code = raw_code.trim().to_ascii_uppercase();
+    let bytes = code.as_bytes();
+    let valid = bytes.len() == 13
+        && code.starts_with(DEV_CODE_PREFIX)
+        && bytes[8] == b'-'
+        && (4..8)
+            .chain(9..13)
+            .all(|i| CODE_ALPHABET.contains(&bytes[i]));
+    if valid {
+        Ok(code)
+    } else {
+        Err(CoreError::IdentityLink(
+            "ожидается код формата DEV-XXXX-XXXX".into(),
+        ))
+    }
 }
 
 /// Извлечь упомянутый `@username` Telegram из реплики пользователя и сохранить как `contact:telegram`.
@@ -354,8 +391,19 @@ pub async fn merge_person_records(
     if primary_person_id == secondary_person_id {
         return Ok(());
     }
-    let now = now_iso();
     let mut tx = pool.begin().await?;
+    merge_person_records_in_tx(&mut tx, primary_person_id, secondary_person_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Слияние внутри уже открытой транзакции: используется и при подтверждении кода устройства.
+async fn merge_person_records_in_tx(
+    tx: &mut sqlx::SqliteConnection,
+    primary_person_id: &str,
+    secondary_person_id: &str,
+) -> CoreResult<()> {
+    let now = now_iso();
 
     sqlx::query("UPDATE users SET person_id = ?1 WHERE person_id = ?2")
         .bind(primary_person_id)
@@ -386,13 +434,134 @@ pub async fn merge_person_records(
         .execute(&mut *tx)
         .await?;
 
-    tx.commit().await?;
     Ok(())
+}
+
+/// Выпустить короткий 15-минутный код `DEV-XXXX-XXXX` для объединения нескольких браузерных устройств.
+pub async fn create_device_link_code(
+    pool: &SqlitePool,
+    person_id: &str,
+    web_user_id: &str,
+) -> CoreResult<LinkCodeResponse> {
+    let code = generate_device_code_str();
+    let now = Utc::now();
+    let expires = now + Duration::minutes(15);
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let exp_s = expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    sqlx::query(
+        "INSERT INTO identity_links (person_id, web_user_id, link_code, method, confidence, status, expires_at, created_at) \
+         VALUES (?1, ?2, ?3, 'invite_code', 1.0, 'pending', ?4, ?5)",
+    )
+    .bind(person_id)
+    .bind(web_user_id)
+    .bind(&code)
+    .bind(&exp_s)
+    .bind(&now_s)
+    .execute(pool)
+    .await?;
+
+    Ok(LinkCodeResponse {
+        link_code: code,
+        deep_link_url: String::new(),
+        expires_at: exp_s,
+    })
+}
+
+/// Привязать текущую веб-сессию (`current_person_id`) к профилю владельца кода `DEV-XXXX-XXXX`.
+pub async fn claim_device_link_code(
+    pool: &SqlitePool,
+    current_person_id: &str,
+    raw_code: &str,
+) -> CoreResult<String> {
+    let code = parse_device_code(raw_code)?;
+    let now_s = now_iso();
+    let mut tx = pool.begin().await?;
+
+    let row = sqlx::query(
+        "SELECT id, person_id, expires_at FROM identity_links \
+         WHERE link_code = ?1 AND status = 'pending'",
+    )
+    .bind(&code)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| CoreError::IdentityLink("код не найден или уже использован".into()))?;
+
+    let link_id: i64 = row.try_get("id")?;
+    let target_person_id: String = row.try_get("person_id")?;
+    let expires_at: Option<String> = row.try_get("expires_at")?;
+
+    if let Some(exp) = expires_at
+        && exp < now_s
+    {
+        sqlx::query(
+            "UPDATE identity_links SET status = 'rejected' WHERE id = ?1 AND status = 'pending'",
+        )
+        .bind(link_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Err(CoreError::IdentityLink("срок действия кода истёк".into()));
+    }
+
+    // Условное обновление закрывает гонку двух устройств с одним кодом.
+    let claimed = sqlx::query(
+        "UPDATE identity_links SET status = 'confirmed' WHERE id = ?1 AND status = 'pending'",
+    )
+    .bind(link_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Err(CoreError::IdentityLink("код уже использован".into()));
+    }
+
+    if target_person_id != current_person_id {
+        merge_person_records_in_tx(&mut tx, &target_person_id, current_person_id).await?;
+    }
+
+    tx.commit().await?;
+    Ok(target_person_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    async fn insert_web_profile(pool: &SqlitePool, person_id: &str, user_id: &str) {
+        let now = now_iso();
+        sqlx::query("INSERT INTO persons (id, created_at, updated_at) VALUES (?1, ?2, ?2)")
+            .bind(person_id)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .expect("person");
+        sqlx::query(
+            "INSERT INTO users (id, person_id, channel, external_id, created_at, last_seen_at) \
+             VALUES (?1, ?2, 'web', ?3, ?4, ?4)",
+        )
+        .bind(user_id)
+        .bind(person_id)
+        .bind(format!("web-{user_id}"))
+        .bind(&now)
+        .execute(pool)
+        .await
+        .expect("user");
+    }
 
     #[test]
     fn generates_and_extracts_invite_codes() {
@@ -402,5 +571,95 @@ mod tests {
 
         let text = format!("Привет! Я с сайта, вот мой код: {} :)", code.to_lowercase());
         assert_eq!(extract_invite_code(&text).as_deref(), Some(code.as_str()));
+    }
+
+    #[test]
+    fn generates_and_validates_device_codes() {
+        let code = generate_device_code_str();
+        assert_eq!(code.len(), 13);
+        assert!(code.starts_with(DEV_CODE_PREFIX));
+        assert_eq!(code.as_bytes()[8], b'-');
+        assert!(
+            code[4..8]
+                .bytes()
+                .chain(code[9..13].bytes())
+                .all(|b| CODE_ALPHABET.contains(&b))
+        );
+        assert_eq!(
+            parse_device_code(&format!(" {code} ")).expect("valid code"),
+            code
+        );
+        assert_eq!(
+            parse_device_code(&code.to_lowercase()).expect("lowercase"),
+            code
+        );
+        assert!(parse_device_code("DEV-IIII-IIII").is_err());
+        assert!(parse_device_code("DEV-1234").is_err());
+        assert!(parse_device_code("TG-ABCD-EFGH").is_err());
+    }
+
+    #[tokio::test]
+    async fn device_code_links_once_and_merges_profile() {
+        let pool = test_pool().await;
+        insert_web_profile(&pool, "p-owner", "u-owner").await;
+        insert_web_profile(&pool, "p-second", "u-second").await;
+
+        let link = create_device_link_code(&pool, "p-owner", "u-owner")
+            .await
+            .expect("create");
+        assert!(link.link_code.starts_with("DEV-"));
+        assert_eq!(link.link_code.len(), 13);
+
+        let canonical = claim_device_link_code(&pool, "p-second", &link.link_code)
+            .await
+            .expect("claim");
+        assert_eq!(canonical, "p-owner");
+
+        let moved: String = sqlx::query_scalar("SELECT person_id FROM users WHERE id = 'u-second'")
+            .fetch_one(&pool)
+            .await
+            .expect("moved user");
+        assert_eq!(moved, "p-owner");
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM identity_links WHERE link_code = ?1")
+                .bind(&link.link_code)
+                .fetch_one(&pool)
+                .await
+                .expect("link status");
+        assert_eq!(status, "confirmed");
+        assert!(
+            claim_device_link_code(&pool, "p-second", &link.link_code)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_device_code_is_rejected() {
+        let pool = test_pool().await;
+        insert_web_profile(&pool, "p-owner", "u-owner").await;
+        let link = create_device_link_code(&pool, "p-owner", "u-owner")
+            .await
+            .expect("create");
+        sqlx::query("UPDATE identity_links SET expires_at = ?1 WHERE link_code = ?2")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&link.link_code)
+            .execute(&pool)
+            .await
+            .expect("expire");
+
+        assert!(
+            claim_device_link_code(&pool, "p-owner", &link.link_code)
+                .await
+                .is_err()
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM identity_links WHERE link_code = ?1")
+                .bind(&link.link_code)
+                .fetch_one(&pool)
+                .await
+                .expect("link status");
+        assert_eq!(status, "rejected");
     }
 }

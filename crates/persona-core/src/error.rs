@@ -35,6 +35,9 @@ pub enum CoreError {
     #[error("ответ модели заблокирован выходным фильтром: {0}")]
     OutputGuardBlocked(String),
 
+    #[error("контекст модели переполнен")]
+    ContextOverflow,
+
     #[error("пользователь заблокирован: {0}")]
     UserBanned(String),
 

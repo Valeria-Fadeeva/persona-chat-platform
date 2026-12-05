@@ -20,7 +20,31 @@ use crate::{
         has_prompt_or_infra_leak, split_into_bubbles, strip_thoughts_and_roleplay,
         violates_neutral_gender,
     },
+    text::truncate_chars,
 };
+
+/// Ответы при переполнении контекста: просят сузить вопрос, не называя инфраструктуру.
+const OVERFLOW_FALLBACKS: &[&str] = &[
+    "Так, дай я переварю — много всего сразу) Напиши коротко, что главное, и я отвечу нормально.",
+    "Я на секунду потеряла нить) Напомни одной фразой, о чём мы, — и продолжим.",
+    "Приняла) Только давай сначала суть, а подробности потом — а то я запуталась.",
+    "Сообщение прямо огромное) Выбери одну мысль, так проще разобраться.",
+];
+
+fn is_context_overflow(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "context size exceeded",
+        "context full",
+        "context length exceeded",
+        "maximum context",
+        "prompt is too long",
+        "prompt tokens",
+        "n_ctx",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningMode {
@@ -46,6 +70,8 @@ pub struct GeneratedReply {
     pub mode: ReasoningMode,
     pub latency_ms: i64,
     pub tokens_out: Option<i64>,
+    /// Ответ дан локальным fallback после переполнения контекста, в память его не пишем.
+    pub degraded: bool,
 }
 
 pub struct LlmClient {
@@ -81,7 +107,47 @@ impl LlmClient {
         }
     }
 
+    /// Свернуть старые реплики в короткую сводку через тот же шлюз и ту же модель.
+    pub async fn summarize_context(
+        &self,
+        person_id: &str,
+        older_messages: &[MessageRecord],
+    ) -> CoreResult<String> {
+        let transcript = older_messages
+            .iter()
+            .map(|m| {
+                let speaker = if m.role == "assistant" {
+                    "Ассистент"
+                } else {
+                    "Пользователь"
+                };
+                format!("{speaker}: {}", m.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let system_prompt = "Сожми диалог в краткий список фактов и договорённостей. Только факты, без обращения к собеседнику.".to_string();
+        let (raw, _trace, _tokens) = self
+            .send_completion(
+                person_id,
+                &system_prompt,
+                &[],
+                &transcript,
+                ReasoningMode::None,
+                false,
+                None,
+            )
+            .await?;
+        let summary = strip_thoughts_and_roleplay(&raw);
+        if has_prompt_or_infra_leak(&summary, &system_prompt) {
+            return Err(CoreError::OutputGuardBlocked(
+                "сводка контекста заблокирована выходным фильтром".into(),
+            ));
+        }
+        Ok(summary)
+    }
+
     /// Выполнить полный цикл генерации с `thought_fallback`, `Output Guard` и `gender_guard`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn generate_reply(
         &self,
         person_id: &str,
@@ -90,18 +156,20 @@ impl LlmClient {
         current_user_prompt: &str,
         detected_gender: Gender,
         preferred_mode: ReasoningMode,
+        context_summary: Option<&str>,
     ) -> CoreResult<GeneratedReply> {
         let started = Instant::now();
         let mut active_mode = preferred_mode;
 
-        let (mut raw_text, mut trace, mut tokens_out) = self
-            .send_completion(
+        let (mut raw_text, mut trace, mut tokens_out, mut degraded) = self
+            .complete_with_budget(
                 person_id,
                 system_prompt,
                 history,
                 current_user_prompt,
                 active_mode,
                 false,
+                context_summary,
             )
             .await?;
 
@@ -110,33 +178,36 @@ impl LlmClient {
         // 1. thought_fallback: если в Low-Reasoning модель исчерпала бюджет и текст пуст -> повтор в None
         if cleaned.is_empty() && active_mode == ReasoningMode::Low {
             active_mode = ReasoningMode::None;
-            let (fb_raw, fb_trace, fb_tok) = self
-                .send_completion(
+            let (fb_raw, fb_trace, fb_tok, fb_degraded) = self
+                .complete_with_budget(
                     person_id,
                     system_prompt,
                     history,
                     current_user_prompt,
                     ReasoningMode::None,
                     false,
+                    context_summary,
                 )
                 .await?;
             raw_text = fb_raw;
             trace = fb_trace;
             tokens_out = fb_tok;
+            degraded = fb_degraded;
             cleaned = strip_thoughts_and_roleplay(&raw_text);
         }
 
         // 2. gender_guard: при Gender::Unknown проверяем отсутствие прямых гендерных окончаний
         if !cleaned.is_empty() && violates_neutral_gender(&cleaned, detected_gender) {
             active_mode = ReasoningMode::None;
-            let (gg_raw, gg_trace, gg_tok) = self
-                .send_completion(
+            let (gg_raw, gg_trace, gg_tok, gg_degraded) = self
+                .complete_with_budget(
                     person_id,
                     system_prompt,
                     history,
                     current_user_prompt,
                     ReasoningMode::None,
                     true,
+                    context_summary,
                 )
                 .await?;
             let gg_clean = strip_thoughts_and_roleplay(&gg_raw);
@@ -145,6 +216,7 @@ impl LlmClient {
                 trace = gg_trace;
                 tokens_out = gg_tok;
                 cleaned = gg_clean;
+                degraded = gg_degraded;
             }
         }
 
@@ -173,9 +245,106 @@ impl LlmClient {
             mode: active_mode,
             latency_ms: started.elapsed().as_millis() as i64,
             tokens_out,
+            degraded,
         })
     }
 
+    /// Стабильно выбирает одну из человечных реплик, чтобы ответ не выглядел случайным шумом.
+    fn degraded_reply_for(seed: &str) -> String {
+        let idx = seed
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+            % OVERFLOW_FALLBACKS.len();
+        OVERFLOW_FALLBACKS[idx].to_string()
+    }
+
+    /// Три ступени деградации: полный контекст -> без истории -> урезанный системный промпт -> человечный ответ.
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_with_budget(
+        &self,
+        person_id: &str,
+        system_prompt: &str,
+        history: &[MessageRecord],
+        current_user_prompt: &str,
+        mode: ReasoningMode,
+        reinforce_neutral_gender: bool,
+        context_summary: Option<&str>,
+    ) -> CoreResult<(String, Option<String>, Option<i64>, bool)> {
+        match self
+            .send_completion(
+                person_id,
+                system_prompt,
+                history,
+                current_user_prompt,
+                mode,
+                reinforce_neutral_gender,
+                context_summary,
+            )
+            .await
+        {
+            Ok((raw, trace, tokens)) => Ok((raw, trace, tokens, false)),
+            Err(CoreError::ContextOverflow) => {
+                tracing::warn!("контекст переполнен, повтор без истории: person {person_id}");
+                let short_prompt = truncate_chars(
+                    current_user_prompt,
+                    self.cfg.slot_ctx_tokens.saturating_mul(3),
+                );
+                match self
+                    .send_completion(
+                        person_id,
+                        system_prompt,
+                        &[],
+                        &short_prompt,
+                        ReasoningMode::None,
+                        reinforce_neutral_gender,
+                        None,
+                    )
+                    .await
+                {
+                    Ok((raw, trace, tokens)) => Ok((raw, trace, tokens, false)),
+                    Err(CoreError::ContextOverflow) => {
+                        tracing::warn!(
+                            "повтор без истории переполнен, режем системный промпт: person {person_id}"
+                        );
+                        let short_system = truncate_chars(
+                            system_prompt,
+                            self.cfg.slot_ctx_tokens.saturating_mul(3),
+                        );
+                        match self
+                            .send_completion(
+                                person_id,
+                                &short_system,
+                                &[],
+                                &short_prompt,
+                                ReasoningMode::None,
+                                reinforce_neutral_gender,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok((raw, trace, tokens)) => Ok((raw, trace, tokens, false)),
+                            Err(CoreError::ContextOverflow) => {
+                                tracing::warn!(
+                                    "слот недоступен, человечный fallback: person {person_id}"
+                                );
+                                Ok((
+                                    Self::degraded_reply_for(current_user_prompt),
+                                    None,
+                                    None,
+                                    true,
+                                ))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_completion(
         &self,
         person_id: &str,
@@ -184,6 +353,7 @@ impl LlmClient {
         current_user_prompt: &str,
         mode: ReasoningMode,
         reinforce_neutral_gender: bool,
+        context_summary: Option<&str>,
     ) -> CoreResult<(String, Option<String>, Option<i64>)> {
         let mut sys = system_prompt.to_string();
         if reinforce_neutral_gender {
@@ -192,8 +362,14 @@ impl LlmClient {
             );
         }
 
-        let mut messages = Vec::with_capacity(history.len() + 2);
+        let mut messages = Vec::with_capacity(history.len() + 3);
         messages.push(json!({ "role": "system", "content": sys }));
+        if let Some(summary) = context_summary {
+            messages.push(json!({
+                "role": "system",
+                "content": format!("[Сводка предыдущего диалога]\n{summary}"),
+            }));
+        }
 
         let assistant_indices: Vec<usize> = history
             .iter()
@@ -268,9 +444,19 @@ impl LlmClient {
         if let Some(api_key) = self.cfg.resolve_api_key() {
             req = req.bearer_auth(api_key);
         }
-        let resp = req.send().await?.error_for_status()?;
+        let resp = req.send().await?;
+        if let Err(err) = resp.error_for_status_ref() {
+            let body = resp.text().await.unwrap_or_default();
+            if is_context_overflow(&body) {
+                return Err(CoreError::ContextOverflow);
+            }
+            return Err(CoreError::Http(err));
+        }
 
         let body: Value = resp.json().await?;
+        if body.get("error").is_some() && is_context_overflow(&body.to_string()) {
+            return Err(CoreError::ContextOverflow);
+        }
         let content = body
             .get("choices")
             .and_then(|c| c.get(0))
@@ -307,5 +493,52 @@ impl LlmClient {
             .saturating_mul(self.cfg.typing_ms_per_char)
             .saturating_add(jitter);
         raw.clamp(self.cfg.typing_clamp_min_ms, self.cfg.typing_clamp_max_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_context_overflow_from_gateway_error() {
+        assert!(is_context_overflow(
+            r#"{"error":{"message":"context size exceeded","code":400}}"#
+        ));
+        assert!(is_context_overflow("Context full: 9000 > 8192"));
+        assert!(!is_context_overflow(
+            r#"{"error":{"message":"bad api key"}}"#
+        ));
+    }
+
+    #[test]
+    fn fallback_reply_is_human_and_stable() {
+        let reply = LlmClient::degraded_reply_for("длинный текст");
+        assert_eq!(reply, LlmClient::degraded_reply_for("длинный текст"));
+        assert!(reply.chars().count() > 20);
+        for marker in [
+            "ИИ",
+            "контекст",
+            "токен",
+            "модель",
+            "127.0.0.1",
+            "11440",
+            "ошибка",
+        ] {
+            assert!(
+                !reply
+                    .to_ascii_lowercase()
+                    .contains(&marker.to_ascii_lowercase())
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_reply_passes_output_guard() {
+        let reply = LlmClient::degraded_reply_for("спам spam spam");
+        assert!(!has_prompt_or_infra_leak(
+            &reply,
+            "системный промпт персонажа"
+        ));
     }
 }

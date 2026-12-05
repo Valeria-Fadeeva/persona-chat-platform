@@ -15,7 +15,8 @@ use axum::{
 };
 use persona_core::{
     db::{ChannelKind, fetch_recent_messages, get_or_create_user},
-    identity_linker::create_web_invite_code,
+    error::CoreError,
+    identity_linker::{claim_device_link_code, create_device_link_code, create_web_invite_code},
 };
 use persona_security::{
     middleware::{format_session_cookie, generate_csp_nonce, security_headers},
@@ -251,4 +252,62 @@ pub async fn health_check(State(st): State<Arc<WebState>>) -> Response {
         )
             .into_response(),
     )
+}
+
+pub async fn create_device_link(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, WebError> {
+    check_origin(&headers, &st.cfg.server.public_origin)?;
+    let sess = authenticate_request(&st, peer, &headers).await?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    verify_csrf_token(&st.security.hmac_secret, &sess.session_id, csrf)
+        .map_err(|e| web_err(StatusCode::FORBIDDEN, e))?;
+
+    let link = create_device_link_code(&st.pool, &sess.person_id, &sess.user_id)
+        .await
+        .map_err(|e| web_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(attach_security_headers(Json(link).into_response()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClaimDeviceLinkRequest {
+    pub code: String,
+}
+
+pub async fn claim_device_link(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ClaimDeviceLinkRequest>,
+) -> Result<Response, WebError> {
+    check_origin(&headers, &st.cfg.server.public_origin)?;
+    let sess = authenticate_request(&st, peer, &headers).await?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    verify_csrf_token(&st.security.hmac_secret, &sess.session_id, csrf)
+        .map_err(|e| web_err(StatusCode::FORBIDDEN, e))?;
+
+    let canonical_person_id = claim_device_link_code(&st.pool, &sess.person_id, &req.code)
+        .await
+        .map_err(|e| {
+            let status = match e {
+                CoreError::Database(_) | CoreError::Migration(_) | CoreError::Io(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                _ => StatusCode::BAD_REQUEST,
+            };
+            web_err(status, e)
+        })?;
+
+    Ok(attach_security_headers(
+        Json(json!({ "person_id": canonical_person_id, "status": "linked" })).into_response(),
+    ))
 }
