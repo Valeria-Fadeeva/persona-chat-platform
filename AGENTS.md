@@ -4,15 +4,11 @@
 
 ---
 
-## 1. Первичный аудит директории и разделение проектов (Обязательный первый шаг)
+## 1. Первичный аудит директории
 
-Перед тем как писать код или создавать Cargo workspace, агент **ОБЯЗАН** проверить содержимое папки `persona-chat-platform` и убедиться, что проекты разделены:
+Перед тем как писать код, агент **ОБЯЗАН** проверить, что `melawy-doc-indexer` уже вынесен в соседний проект, а в `persona-chat-platform` остались только файлы веб-платформы и Telegram-адаптера (`SPEC_1.md`, `AGENTS.md`, `CUSTOM_TOOLS_AND_GUARDRAILS.md`, `ARCHITECTURE_ECOSYSTEM_REVIEW.md`, `TODO.md`, `prompts/persona_system.md`, миграции и код крейтов).
 
-1. **Выделение проекта `melawy-doc-indexer` (направление Melawy Linux):**
-   * Создать соседнюю директорию `../melawy-doc-indexer/` (если ещё не создана) и перенести туда все артефакты системного индексатора (`melawy-doc-indexer-SPEC.md` -> `SPEC.md`, `init-melawy-qdrant.sh`, `90-melawy-doc-indexer.hook`, `PKGBUILD`, `melawy-doc-indexer.*`).
-   * **Инвариант безопасности индексатора:** При индексации документации в `melawy-doc-indexer` категорически запрещено индексировать конфигурационные файлы с секретами (`/etc/*shadow*`, `.env`, приватные ключи SSH/TLS, токены API), чтобы исключить утечку секретов через векторный поиск Qdrant.
-2. **Упорядочивание `persona-chat-platform`:**
-   * Оставить в `persona-chat-platform` только файлы веб-платформы и Telegram-адаптера (`SPEC.md`, `AGENTS.md`, `CUSTOM_TOOLS_AND_GUARDRAILS.md`, `ARCHITECTURE_ECOSYSTEM_REVIEW.md`, `TODO.md`, `prompts/persona_system.md`, миграции и код крейтов).
+**Инвариант безопасности индексатора:** при индексации документации в `../melawy-doc-indexer/` запрещено индексировать конфигурационные файлы с секретами (`/etc/*shadow*`, `.env`, приватные ключи SSH/TLS, токены API), чтобы исключить утечку через векторный поиск Qdrant.
 
 ---
 
