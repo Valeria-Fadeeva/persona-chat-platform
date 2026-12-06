@@ -148,6 +148,34 @@ impl LlmClient {
         Ok(summary)
     }
 
+    /// Выполнить одиночный системный запрос (для фильтрации фактов и проактивных напоминаний).
+    pub async fn generate_summary_text(
+        &self,
+        person_id: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> CoreResult<String> {
+        let (raw, _trace, _tokens) = self
+            .send_completion(
+                None,
+                person_id,
+                system_prompt,
+                &[],
+                user_prompt,
+                ReasoningMode::None,
+                false,
+                None,
+            )
+            .await?;
+        let cleaned = strip_thoughts_and_roleplay(&raw);
+        if has_prompt_or_infra_leak(&cleaned, system_prompt) {
+            return Err(CoreError::OutputGuardBlocked(
+                "ответ заблокирован выходным фильтром".into(),
+            ));
+        }
+        Ok(cleaned)
+    }
+
     /// Выполнить полный цикл генерации с `thought_fallback`, `Output Guard` и `gender_guard`.
     #[allow(clippy::too_many_arguments)]
     pub async fn generate_reply(

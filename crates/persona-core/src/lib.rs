@@ -10,6 +10,7 @@
 //! и клиенты `Hindsight` / `BGE-large` / `Qdrant`.
 
 pub mod config;
+pub mod dav_export;
 pub mod db;
 pub mod error;
 pub mod export;
@@ -21,5 +22,6 @@ pub mod orchestrator;
 pub mod output_guard;
 pub mod telegram_state;
 mod text;
+pub mod tg_importer;
 pub mod time_context;
 pub mod weibull;

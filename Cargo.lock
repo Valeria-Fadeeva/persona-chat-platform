@@ -2405,6 +2405,7 @@ dependencies = [
  "persona-core",
  "persona-security",
  "rand 0.10.4",
+ "sqlx",
  "teloxide",
  "tokio",
  "tracing",

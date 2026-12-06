@@ -10,6 +10,7 @@ mod bot_api;
 mod debouncer;
 mod humanizer;
 mod mtproto;
+mod scheduler;
 
 use std::{
     collections::HashMap,
@@ -38,6 +39,9 @@ use crate::{
 
 /// Отложенные сообщения, ждущие окончания ручной паузы. Ключ — `chat_id`.
 pub type PendingPayloads = Arc<Mutex<HashMap<i64, PendingTgMessage>>>;
+
+/// Общий лок, чтобы проактивный планировщик не сработал одновременно в двух контурах.
+pub type ProactiveLock = Arc<Mutex<()>>;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -272,21 +276,38 @@ async fn main() -> anyhow::Result<()> {
         cfg.telegram.debounce_max_secs,
     ));
     let payloads: PendingPayloads = Arc::new(Mutex::new(HashMap::new()));
+    let proactive_lock: ProactiveLock = Arc::new(Mutex::new(()));
 
     let bot_cfg = Arc::clone(&cfg);
     let bot_orchestrator = orchestrator.clone();
     let bot_debouncer = Arc::clone(&debouncer);
     let bot_payloads = Arc::clone(&payloads);
+    let bot_proactive = Arc::clone(&proactive_lock);
     let bot = tokio::spawn(async move {
-        bot_api::run_bot_api(bot_cfg, bot_orchestrator, bot_debouncer, bot_payloads).await
+        bot_api::run_bot_api(
+            bot_cfg,
+            bot_orchestrator,
+            bot_debouncer,
+            bot_payloads,
+            bot_proactive,
+        )
+        .await
     });
 
     let tg_cfg = Arc::clone(&cfg);
     let tg_orchestrator = orchestrator.clone();
     let tg_debouncer = Arc::clone(&debouncer);
     let tg_payloads = Arc::clone(&payloads);
+    let tg_proactive = Arc::clone(&proactive_lock);
     let userbot = tokio::spawn(async move {
-        mtproto::run_userbot(tg_cfg, tg_orchestrator, tg_debouncer, tg_payloads).await
+        mtproto::run_userbot(
+            tg_cfg,
+            tg_orchestrator,
+            tg_debouncer,
+            tg_payloads,
+            tg_proactive,
+        )
+        .await
     });
 
     let (bot_result, userbot_result) = tokio::join!(bot, userbot);

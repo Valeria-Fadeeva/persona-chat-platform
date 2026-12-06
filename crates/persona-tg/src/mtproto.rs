@@ -29,9 +29,10 @@ use tokio::{sync::Mutex, time::sleep};
 use tracing::{info, warn};
 
 use crate::{
-    PendingPayloads,
+    PendingPayloads, ProactiveLock,
     debouncer::{MergedTgBatch, PendingTgMessage, TgChatType, TgDebouncer},
-    defer_message, deliver_reply, generate_telegram_reply, note_sent_reply, take_deferred,
+    defer_message, deliver_reply, generate_telegram_reply, note_sent_reply, scheduler,
+    take_deferred,
 };
 
 /// Кэш `PeerRef` для отложенных сообщений, ключ — `chat_id`.
@@ -45,6 +46,7 @@ pub async fn run_userbot(
     orchestrator: ChatOrchestrator,
     debouncer: Arc<TgDebouncer>,
     payloads: PendingPayloads,
+    proactive_lock: ProactiveLock,
 ) -> anyhow::Result<()> {
     let api_id =
         TelegramConfig::resolve_secret(cfg.telegram.api_id_env.as_deref(), "TELEGRAM_API_ID")?
@@ -88,6 +90,7 @@ pub async fn run_userbot(
         .await
         .map_err(|err| anyhow::anyhow!("stream_updates: {err}"))?;
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
+    let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
     let peer_refs: PeerRefs = Arc::new(Mutex::new(HashMap::new()));
     let sent_msg_ids: SentMsgIds = Arc::new(Mutex::new(HashSet::new()));
 
@@ -107,6 +110,39 @@ pub async fn run_userbot(
                 .await
                 {
                     warn!("persona-tg: ошибка отложенной отправки (MTProto): {err:#}");
+                }
+            }
+            _ = proactive_ticker.tick() => {
+                let _guard = proactive_lock.lock().await;
+                match scheduler::collect_due_proactive_messages(&cfg, &orchestrator).await {
+                    Ok(messages) => {
+                        for (chat_id, text) in messages {
+                            match resolve_peer_ref(&client, &peer_refs, chat_id).await {
+                                Ok(Some(peer_ref)) => {
+                                    if let Err(err) =
+                                        send_text(&client, peer_ref, &sent_msg_ids, &text).await
+                                    {
+                                        warn!(
+                                            "persona-tg: proactive ping (MTProto) в чат {chat_id}: {err:#}"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {
+                                    warn!(
+                                        "persona-tg: proactive ping: чат {chat_id} не найден в MTProto"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "persona-tg: proactive ping: peer {chat_id}: {err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("persona-tg: proactive scheduler (MTProto): {err:#}");
+                    }
                 }
             }
             update = updates.next() => {
@@ -360,4 +396,26 @@ async fn dispatch_due(
         .await?;
     }
     Ok(())
+}
+
+async fn resolve_peer_ref(
+    client: &Client,
+    peer_refs: &PeerRefs,
+    chat_id: i64,
+) -> anyhow::Result<Option<PeerRef>> {
+    if let Some(peer_ref) = peer_refs.lock().await.get(&chat_id).cloned() {
+        return Ok(Some(peer_ref));
+    }
+
+    let mut dialogs = client.iter_dialogs();
+    while let Some(dialog) = dialogs.next().await? {
+        if dialog.peer_id().bot_api_dialog_id() == Some(chat_id) {
+            let Ok(Some(peer_ref)) = dialog.peer().to_ref().await else {
+                continue;
+            };
+            peer_refs.lock().await.insert(chat_id, peer_ref);
+            return Ok(Some(peer_ref));
+        }
+    }
+    Ok(None)
 }

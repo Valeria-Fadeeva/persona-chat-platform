@@ -25,9 +25,10 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::{
-    PendingPayloads,
+    PendingPayloads, ProactiveLock,
     debouncer::{MergedTgBatch, PendingTgMessage, TgDebouncer},
-    defer_message, deliver_reply, generate_telegram_reply, note_sent_reply, take_deferred,
+    defer_message, deliver_reply, generate_telegram_reply, note_sent_reply, scheduler,
+    take_deferred,
 };
 
 /// Извлечь код из `/start TG-XXXX-XXXX`. Для обычного текста вернуть исходный текст.
@@ -47,6 +48,7 @@ pub async fn run_bot_api(
     orchestrator: ChatOrchestrator,
     debouncer: Arc<TgDebouncer>,
     payloads: PendingPayloads,
+    proactive_lock: ProactiveLock,
 ) -> anyhow::Result<()> {
     let token = TelegramConfig::resolve_secret(
         cfg.telegram.bot_token_env.as_deref(),
@@ -55,6 +57,7 @@ pub async fn run_bot_api(
     let bot = Bot::new(token);
     let mut offset = 0i32;
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
+    let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
 
     info!("persona-tg: Bot API-контур запущен");
     loop {
@@ -70,6 +73,23 @@ pub async fn run_bot_api(
                 .await
                 {
                     warn!("persona-tg: ошибка отложенной отправки (Bot API): {err:#}");
+                }
+            }
+            _ = proactive_ticker.tick() => {
+                let _guard = proactive_lock.lock().await;
+                match scheduler::collect_due_proactive_messages(&cfg, &orchestrator).await {
+                    Ok(messages) => {
+                        for (chat_id, text) in messages {
+                            if let Err(err) = send_text(&bot, ChatId(chat_id), &text).await {
+                                warn!(
+                                    "persona-tg: proactive ping (Bot API) в чат {chat_id}: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("persona-tg: proactive scheduler (Bot API): {err:#}");
+                    }
                 }
             }
             updates = async { bot.get_updates().offset(offset).timeout(10).await } => {

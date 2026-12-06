@@ -24,7 +24,8 @@ use axum::{
 use clap::{Parser, Subcommand};
 use persona_core::{
     config::AppConfig, db::init_sqlite_pool, export::export_chatml_jsonl,
-    orchestrator::ChatOrchestrator,
+    orchestrator::ChatOrchestrator, telegram_state::InteractionMode,
+    tg_importer::import_telegram_history_file,
 };
 use persona_security::rate_limit::SecurityGate;
 use rand::Rng;
@@ -49,6 +50,15 @@ struct Cli {
 enum Commands {
     /// Запустить HTTP/WebSocket сервер
     Serve,
+    /// Импортировать экспорт истории Telegram (result.json / .jsonl)
+    ImportTg {
+        #[arg(short, long)]
+        file: PathBuf,
+        #[arg(long, default_value = "active")]
+        mode: String,
+        #[arg(long)]
+        skip_llm_filter: bool,
+    },
     /// Экспортировать чистые диалоги в формат ChatML JSONL
     ExportJsonl {
         #[arg(short, long, default_value = "./exports/chat_dataset.jsonl")]
@@ -90,6 +100,31 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .context("ошибка экспорта JSONL")?;
             println!("Экспортировано сессий: {count} -> {}", output.display());
+            return Ok(());
+        }
+        Commands::ImportTg {
+            file,
+            mode,
+            skip_llm_filter,
+        } => {
+            let mode = InteractionMode::parse(&mode)
+                .filter(|m| matches!(m, InteractionMode::Active | InteractionMode::SoftHold))
+                .context("режим должен быть active или soft_hold")?;
+            let (llm, memory) = if skip_llm_filter {
+                (None, None)
+            } else {
+                (Some(orchestrator.llm.as_ref()), Some(&orchestrator.memory))
+            };
+            let stats = import_telegram_history_file(&pool, &cfg, llm, memory, &file, mode)
+                .await
+                .context("ошибка импорта истории Telegram")?;
+            println!(
+                "Импорт завершён: person_id={}, импортировано={}, дубликатов={}, фактов={}",
+                stats.person_id,
+                stats.imported_messages,
+                stats.skipped_duplicates,
+                stats.extracted_facts
+            );
             return Ok(());
         }
         Commands::Serve => {}
@@ -136,6 +171,15 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/device-link/claim",
             post(handlers::claim_device_link),
         )
+        .route(
+            "/api/v1/contacts/{person_id}/vcard",
+            get(handlers::contact_vcard),
+        )
+        .route(
+            "/api/v1/calendar/{event_id}/ics",
+            get(handlers::calendar_event_ics),
+        )
+        .route("/api/v1/calendar/events", post(handlers::create_event))
         .route("/ws/chat", get(ws::ws_handler))
         .route("/health", get(handlers::health_check))
         .layer(DefaultBodyLimit::max(max_body))

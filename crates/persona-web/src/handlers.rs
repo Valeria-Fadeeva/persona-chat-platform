@@ -14,6 +14,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use persona_core::{
+    dav_export::{
+        CalendarEventType, NewCalendarEvent, create_calendar_event, get_calendar_event,
+        get_or_build_contact_card, render_ics, render_vcard,
+    },
     db::{ChannelKind, fetch_recent_messages, get_or_create_user},
     error::CoreError,
     identity_linker::{claim_device_link_code, create_device_link_code, create_web_invite_code},
@@ -309,5 +313,145 @@ pub async fn claim_device_link(
 
     Ok(attach_security_headers(
         Json(json!({ "person_id": canonical_person_id, "status": "linked" })).into_response(),
+    ))
+}
+
+/// Экспорт карточки контакта в формате vCard 4.0.
+pub async fn contact_vcard(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(person_id): Path<String>,
+) -> Result<Response, WebError> {
+    let sess = authenticate_request(&st, peer, &headers).await?;
+    if person_id != sess.person_id {
+        return Err(web_err(
+            StatusCode::FORBIDDEN,
+            "доступ к чужой карточке контакта запрещён",
+        ));
+    }
+
+    let card = get_or_build_contact_card(&st.pool, &person_id, &st.cfg.persona.timezone)
+        .await
+        .map_err(|e| web_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let resp = (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/vcard; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"contact.vcf\""),
+            ),
+        ],
+        render_vcard(&card),
+    )
+        .into_response();
+
+    Ok(attach_security_headers(resp))
+}
+
+/// Экспорт события календаря в формате iCalendar 2.0.
+pub async fn calendar_event_ics(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(event_id): Path<String>,
+) -> Result<Response, WebError> {
+    let sess = authenticate_request(&st, peer, &headers).await?;
+    let event = get_calendar_event(&st.pool, &event_id)
+        .await
+        .map_err(|e| web_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| web_err(StatusCode::NOT_FOUND, "событие календаря не найдено"))?;
+    if event
+        .person_id
+        .as_deref()
+        .is_some_and(|pid| pid != sess.person_id)
+    {
+        return Err(web_err(
+            StatusCode::FORBIDDEN,
+            "доступ к чужому событию календаря запрещён",
+        ));
+    }
+
+    let resp = (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/calendar; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"event.ics\""),
+            ),
+        ],
+        render_ics(&event),
+    )
+        .into_response();
+
+    Ok(attach_security_headers(resp))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateCalendarEventRequest {
+    /// `null` — личное напоминание владельца без привязки к собеседнику.
+    pub person_id: Option<String>,
+    pub title: String,
+    pub description: Option<String>,
+    pub event_type: CalendarEventType,
+    /// Unix timestamp (секунды) срабатывания.
+    pub trigger_at: i64,
+    pub context_hint: Option<String>,
+}
+
+/// Ручное создание события календаря с проверкой Origin, сессии и CSRF.
+pub async fn create_event(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCalendarEventRequest>,
+) -> Result<Response, WebError> {
+    check_origin(&headers, &st.cfg.server.public_origin)?;
+    let sess = authenticate_request(&st, peer, &headers).await?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    verify_csrf_token(&st.security.hmac_secret, &sess.session_id, csrf)
+        .map_err(|e| web_err(StatusCode::FORBIDDEN, e))?;
+
+    if let Some(person_id) = &req.person_id
+        && person_id != &sess.person_id
+    {
+        return Err(web_err(
+            StatusCode::FORBIDDEN,
+            "нельзя создать событие для другого собеседника",
+        ));
+    }
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(web_err(
+            StatusCode::BAD_REQUEST,
+            "заголовок события не может быть пустым",
+        ));
+    }
+
+    let event = create_calendar_event(
+        &st.pool,
+        &NewCalendarEvent {
+            person_id: req.person_id.as_deref(),
+            title,
+            description: req.description.as_deref(),
+            event_type: req.event_type,
+            trigger_at: req.trigger_at,
+            context_hint: req.context_hint.as_deref(),
+        },
+    )
+    .await
+    .map_err(|e| web_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(attach_security_headers(
+        (StatusCode::CREATED, Json(event)).into_response(),
     ))
 }

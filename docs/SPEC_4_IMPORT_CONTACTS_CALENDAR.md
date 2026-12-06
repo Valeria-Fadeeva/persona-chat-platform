@@ -1,75 +1,70 @@
-# Техспека №4: Импорт истории Telegram, карточки контактов (vCard) и проактивный календарь (iCalendar)
+# SPEC 4 — Импорт контактов и календарь (vCard/iCalendar)
 
-## 0. Инварианты проекта
-- Rust `edition = "2024"`, лицензия `AGPL-3.0-or-later`.
-- Запрещены `.unwrap()`, `.expect()`, `panic!()` в продакшен-коде.
-- Внешние адреса задаются раздельно через `host`, `port` и `endpoint`.
-- Согласно `AGENTS.md`, модели персонажа (`WaifuGemma4`) **не передаются** описания инструментов (`tools` / `MCP`); извлечение событий и обновление карточек выполняется через детерминированные и фоновые задачи `persona-core`, а ручное управление — через HTTP API `persona-web` и CLI-команды.
-- Все экспортируемые файлы (`.vcf`, `.ics`) генерируются строго по стандартам RFC 6350 (vCard 4.0) и RFC 5545 (iCalendar 2.0).
+## 1. Цель
 
----
+- Импортировать историю переписки Telegram в SQLite/Hindsight с сохранением `person_id`, дедупликацией и режимом взаимодействия.
+- Экспортировать карточки контактов в vCard 4.0 (`render_vcard`) и события в iCalendar 2.0 (`render_ics`).
+- Планировать проактивные напоминания и отправлять их через активный Telegram-контур.
 
-## Часть 1. Миграция базы данных (`migrations/0003_contacts_and_calendar.sql`)
+## 2. Миграции
 
-- **Таблица `contact_cards` (привязана к `persons.id`):**
-  - `person_id TEXT PRIMARY KEY NOT NULL REFERENCES persons(id) ON DELETE CASCADE`
-  - `full_name TEXT`
-  - `telegram_username TEXT`
-  - `phone TEXT`
-  - `email TEXT`
-  - `city TEXT`
-  - `timezone TEXT NOT NULL DEFAULT 'Asia/Yekaterinburg'`
-  - `interests_json TEXT NOT NULL DEFAULT '[]'`
-  - `notes TEXT`
-  - `updated_at TEXT NOT NULL`
-- **Таблица `calendar_events`:**
-  - `id TEXT PRIMARY KEY NOT NULL` (UUIDv7)
-  - `person_id TEXT REFERENCES persons(id) ON DELETE CASCADE` (`NULL` — личное напоминание владельца)
-  - `title TEXT NOT NULL`
-  - `description TEXT`
-  - `event_type TEXT NOT NULL CHECK (event_type IN ('followup_ping', 'shared_meeting', 'owner_reminder'))`
-  - `trigger_at INTEGER NOT NULL` (Unix timestamp срабатывания)
-  - `status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'triggered', 'cancelled', 'skipped'))`
-  - `context_hint TEXT`
-  - `created_at TEXT NOT NULL`
-- Индекс `idx_calendar_events_pending ON calendar_events(trigger_at) WHERE status = 'pending'`.
+- `migrations/0003_contacts_and_calendar.sql`:
+  - `contact_cards` — карточки контактов с `person_id`, `full_name`, `telegram_username`, `phone`, `email`, `city`, `timezone`, `interests_json`, `notes`, `updated_at`.
+  - `calendar_events` — события с `id`, `person_id` (может быть `NULL` для личного напоминания владельца), `title`, `description`, `event_type`, `trigger_at`, `status`, `context_hint`, `created_at`.
+  - Индексы по `trigger_at` для ожидающих событий и по `person_id`.
+- `event_type`: `followup_ping`, `shared_meeting`, `owner_reminder`; `status`: `pending`, `triggered`, `cancelled`, `skipped`.
+- Все запросы — параметризованный `sqlx`; изоляция по `person_id` обязательна.
 
----
+## 3. Импорт истории Telegram (`persona-core`)
 
-## Часть 2. Конвейер импорта `TG JSON / JSONL` (`crates/persona-core/src/tg_importer.rs`)
+- `tg_importer.rs::import_telegram_history_file(pool, cfg, llm, memory, file, mode)` читает экспорт Telegram (`result.json` или `.jsonl`).
+- Каждое сообщение привязывается к `person_id` владельца из `cfg.owner.telegram_user_id`; ключ дедупликации — `(channel = 'telegram', user_id, external_msg_id)`.
+- Сообщения владельца сохраняются с `role = 'assistant'` и `owner_override = true`; остальные — как реплики собеседника.
+- С извлечением фактов: `LlmClient::generate_summary_text` → `[[FACTS]]` → `weibull::Veracity::Imported` и запись в `MemoryHub` только при `trust_score >= 70`.
+- `--skip-llm-filter` передаёт `llm = None, memory = None`: импортируются только сообщения, без извлечения фактов.
+- Итоговый режим пишется через `set_interaction_mode(person_id, mode, Some(now_ts))`.
 
-### 2.1. Парсер экспорта Telegram и CLI-команда в `persona-web`
-- Поддержка формата Telegram Desktop (`result.json` с `chats.list` / одиночным объектом чата -> `messages`) и построчного `.jsonl`.
-- Привязка собеседника через `get_or_create_user(..., ChannelKind::Telegram, ...)` с возможностью задать `InteractionMode` (`active` или `soft_hold` для «чемоданов без ручки»).
-- Идемпотентность: повторный импорт того же файла пропускает сообщения, для которых в `messages` уже существует запись с тем же `(channel = 'telegram', user_id, external_msg_id)`.
-- CLI-подкоманда `persona-web import-tg --file <path> [--mode active|soft_hold] [--skip-llm-filter]`.
+## 4. Экспорт vCard и iCalendar
 
-### 2.2. Нейтральная LLM-фильтрация фактов без искажения сути
-- Сообщения диалога нарезаются батчами по 25 реплик и прогоняются через `LlmClient` с жёстким системным промптом:
-  - извлечь объективные факты, события, интересы, город, имя, договорённости и границы общения;
-  - не приукрашивать факты и не переносить резкий/токсичный стиль переписки в манеру ответов Алисы.
-- Извлечённые факты обновляют `contact_cards` (через `upsert_contact_card`) и записываются в `memory_items` (`Veracity::Imported`) и `MemoryHub` (`RetainTask`).
+### 4.1 HTTP API (`persona-web`)
 
----
+| Метод | Путь | Ответ |
+| --- | --- | --- |
+| `GET` | `/api/v1/contacts/{person_id}/vcard` | `text/vcard; charset=utf-8`, `contact.vcf` |
+| `GET` | `/api/v1/calendar/{event_id}/ics` | `text/calendar; charset=utf-8`, `event.ics` |
+| `POST` | `/api/v1/calendar/events` | `201 Created`, JSON созданного события |
 
-## Часть 3. Карточки контактов (`.vcf`), календарь (`.ics`) и проактивный планировщик
+- `handlers::contact_vcard`: требуется сессия; путь должен совпадать с `sess.person_id`, иначе `403`. Карточка собирается через `get_or_build_contact_card`.
+- `handlers::calendar_event_ics`: требуется сессия; событие с `person_id = NULL` доступно владельцу, событие с конкретным `person_id` — только его владельцу. Отсутствующее событие — `404`.
+- `handlers::create_event`: проверяются `Origin` (`check_origin`), сессия и CSRF (`x-csrf-token`, `verify_csrf_token`). Поле `person_id` в теле запроса, если задано, обязано совпадать с `sess.person_id`; `null` создаёт личное напоминание владельца. Пустой `title` — `400`.
+- Тело `POST`: `person_id`, `title`, `description`, `event_type`, `trigger_at` (Unix-секунды), `context_hint`.
 
-### 3.1. Генерация RFC-файлов и HTTP API (`crates/persona-core/src/dav_export.rs` + `persona-web`)
-- `GET /api/v1/contacts/{person_id}/vcard` -> возвращает `contact.vcf` (`Content-Type: text/vcard; charset=utf-8`, vCard 4.0).
-- `GET /api/v1/calendar/{event_id}/ics` -> возвращает `event.ics` (`Content-Type: text/calendar; charset=utf-8`, iCalendar 2.0).
-- `POST /api/v1/calendar/events` (защищённый CSRF-токеном) -> создание события/напоминания вручную из веб-интерфейса.
+### 4.2 CLI импорта
 
-### 3.2. Фоновый детектор событий и проактивные пинги (`crates/persona-tg/src/scheduler.rs`)
-- В фоновом цикле после обработки реплик собеседника (`ActorRole::Interlocutor`) детектор намерений/планов (например, *«в выходные бегу полумарафон»*) создаёт `calendar_events` с `event_type = 'followup_ping'` и `trigger_at` после указанного времени.
-- **Фоновый тикер в `persona-tg` (интервал 60 секунд):**
-  - Выбирает события `status = 'pending'` и `trigger_at <= now`.
-  - **Защитные проверки перед отправкой:**
-    1. Собеседник не в `InteractionMode::Blocked` и нет активной ручной паузы (`!is_manually_paused`).
-    2. Локальное время собеседника (`contact_cards.timezone`, fallback на `cfg.persona.timezone`) попадает в дневное окно `10:00–21:00` (иначе `trigger_at` сдвигается на ближайшие `10:30`).
-    3. С последнего сообщения в чате прошло не менее `4` часов (`14400` сек).
-  - Генерирует тёплое сообщение по `context_hint` с учётом `InteractionMode` (`active` / `soft_hold`) и правила осознанного молчания `[[NO_REPLY]]`, отправляет через активный контур Telegram (`mtproto` / `bot_api`) и переводит событие в `status = 'triggered'`.
+```bash
+persona-web import-tg --file <path> [--mode active|soft_hold] [--skip-llm-filter]
+```
 
----
+- `--mode` разбирается через `InteractionMode::parse` и ограничен значениями `active` (по умолчанию) и `soft_hold`.
+- `--skip-llm-filter` отключает вызов LLM и запись в Hindsight.
+- Команда открывает тот же `AppConfig` и пул SQLite, что и `serve`, и печатает итоговую статистику импорта.
 
-## Часть 4. Проверка
-- Выполнить `cargo fmt --all -- --check`, `cargo test --workspace` и `cargo clippy --workspace --all-targets -- -D warnings`.
+### 4.3 Проактивный планировщик (`persona-tg`)
+
+- `scheduler.rs::collect_due_proactive_messages(cfg, orchestrator)` выбирает до 10 событий `pending` с `trigger_at <= now`.
+- Проверки перед отправкой: режим из `telegram_chats`, `manual_pause_until`, тихие часы (10:00–21:00 по часовому поясу собеседника), минимальная тишина 4 часа после последнего сообщения.
+- Текст генерируется через `LlmClient::generate_summary_text` без инструментов/MCP; `[[NO_REPLY]]` означает `skipped`.
+- Перед возвратом сообщение пишется в SQLite как реплика `assistant`, а событие получает статус `triggered`.
+- Планировщик вызывается из `bot_api.rs` и `mtproto.rs` отдельным тикером раз в 60 с; существующий тикер 15 с для `dispatch_due` сохраняется. Общий `ProactiveLock` сериализует сбор событий между контурами, чтобы не отправить одно напоминание дважды.
+- Возвращённые пары `(chat_id, text)` отправляются через контур, в котором сработал тикер: Bot API — `send_text(bot, ChatId, ...)`; MTProto — `send_text(client, PeerRef, ...)`, `PeerRef` берётся из кэша диалогов или находится через `iter_dialogs()`.
+- Внешние фоновые сервисы не используются.
+
+Автоматического детектора событий по завершённым репликам пока нет: события создаются через `POST /api/v1/calendar/events` и в unit-тестах `dav_export.rs`.
+
+## 5. Проверки
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```

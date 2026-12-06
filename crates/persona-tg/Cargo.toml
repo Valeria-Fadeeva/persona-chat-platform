@@ -16,6 +16,7 @@ grammers-session = { version = "0.12.0", features = ["sqlite-storage"] }
 persona-core = { version = "0.1.0", path = "../persona-core" }
 persona-security = { version = "0.1.0", path = "../persona-security" }
 rand = "0.10.4"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite-unbundled", "migrate", "chrono", "uuid"] }
 teloxide = { version = "0.17.0", features = ["macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
