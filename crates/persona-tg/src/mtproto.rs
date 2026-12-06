@@ -215,6 +215,15 @@ async fn handle_update(
         if sent_msg_ids.lock().await.remove(&msg_id) {
             return Ok(());
         }
+        // Перехват работает только в личных диалогах с собеседниками
+        if channel_type != TgChatType::Private {
+            return Ok(());
+        }
+        if let Some(peer) = message.peer()
+            && let Ok(Some(peer_ref)) = peer.to_ref().await
+        {
+            peer_refs.lock().await.insert(chat_id, peer_ref);
+        }
         let external_user_id = if cfg.owner.telegram_user_id != 0 {
             cfg.owner.telegram_user_id.to_string()
         } else {
@@ -223,14 +232,14 @@ async fn handle_update(
         if external_user_id.is_empty() {
             return Ok(());
         }
-        if let Some(person_id) = orchestrator
-            .record_owner_override(&external_user_id, text, Utc::now())
+        if let Some(interlocutor_person_id) = orchestrator
+            .record_owner_override(&external_user_id, chat_id, text, Utc::now())
             .await?
         {
             telegram_state::upsert_telegram_chat(
                 &orchestrator.pool,
                 chat_id,
-                &person_id,
+                &interlocutor_person_id,
                 channel_type.as_str(),
                 None,
             )

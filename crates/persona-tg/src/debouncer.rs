@@ -7,7 +7,6 @@
 //! объединяет серию коротких сообщений от одного собеседника за 5–8 секунд
 //! в один контекстный ход перед обращением в `ChatOrchestrator`.
 
-#![allow(dead_code)]
 use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, Utc};

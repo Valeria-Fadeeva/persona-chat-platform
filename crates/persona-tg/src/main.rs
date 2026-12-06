@@ -170,12 +170,12 @@ where
     .await
 }
 
-/// Сохранить привязку чата, кэш `msg_id` и ручную паузу после ответа собеседнику.
+/// Сохранить привязку чата, кэш `msg_id` и при необходимости сбросить истёкшую ручную паузу.
 pub async fn note_sent_reply(
     orchestrator: &ChatOrchestrator,
     batch: &MergedTgBatch,
     person_id: &str,
-    role: ActorRole,
+    _role: ActorRole,
     last_bot_msg_id: Option<i64>,
     sent_any: bool,
 ) -> anyhow::Result<()> {
@@ -195,14 +195,17 @@ pub async fn note_sent_reply(
         telegram_state::set_bot_message_id(&orchestrator.pool, batch.chat_id, msg_id).await?;
     }
 
-    // Владелец не получает паузу после собственных исходящих сообщений.
-    if sent_any && role == ActorRole::Interlocutor {
-        let until = Utc::now().timestamp() + orchestrator.cfg.telegram.manual_pause_secs as i64;
+    // Если собеседник был в режиме `ManualPause`, после истечения паузы и ответа бота
+    // возвращаем режим в `Active` (при этом `SoftHold` и `Blocked` не трогаем).
+    if sent_any
+        && let Ok(telegram_state::InteractionMode::ManualPause) =
+            telegram_state::get_interaction_mode(&orchestrator.pool, person_id).await
+    {
         telegram_state::set_interaction_mode(
             &orchestrator.pool,
             person_id,
-            telegram_state::InteractionMode::ManualPause,
-            Some(until),
+            telegram_state::InteractionMode::Active,
+            None,
         )
         .await?;
     }

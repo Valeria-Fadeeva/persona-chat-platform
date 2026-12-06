@@ -564,65 +564,78 @@ impl ChatOrchestrator {
         })
     }
 
-    /// Записать реплику владельца из Userbot: без ответа модели, но с пометкой `owner_override`.
-    /// Возвращает `Some(person_id)` владельца при успешной записи.
+    /// Записать реплику владельца из Userbot в ленту собеседника (`target_chat_id`):
+    /// без ответа модели, но с пометкой `owner_override = true` и постановкой `ManualPause`
+    /// именно на собеседника. Возвращает `Some(interlocutor_person_id)` при успешной записи.
     pub async fn record_owner_override(
         &self,
-        external_user_id: &str,
+        owner_external_id: &str,
+        target_chat_id: i64,
         text: &str,
         timestamp: DateTime<Utc>,
     ) -> CoreResult<Option<String>> {
-        let (mut user, mut person, _) = get_or_create_user(
-            &self.pool,
-            ChannelKind::Telegram,
-            external_user_id,
-            None,
-            None,
-        )
-        .await?;
-        let mut role =
-            ActorRole::for_identity(&self.cfg.owner, &person.id, Some(user.external_id.as_str()));
-        if role != ActorRole::Owner && !self.cfg.owner.canonical_person_id.trim().is_empty() {
-            // Владелец может быть задан только каноническим person_id: находим его Telegram-аккаунт.
-            let linked_external_id: Option<String> = sqlx::query_scalar(
-                "SELECT external_id FROM users WHERE person_id = ?1 AND channel = 'telegram' \
-                 ORDER BY last_seen_at DESC LIMIT 1",
+        // 1. Убеждаемся, что отправитель — действительно владелец
+        let owner_role = ActorRole::for_identity(
+            &self.cfg.owner,
+            &self.cfg.owner.canonical_person_id,
+            Some(owner_external_id),
+        );
+        if owner_role != ActorRole::Owner {
+            return Ok(None);
+        }
+
+        // 2. Определяем собеседника: сначала по существующей привязке `telegram_chats`,
+        //    а если диалог первый — по `target_chat_id` (в личке Telegram chat_id == user_id собеседника).
+        let (peer_user, peer_person) = if let Some(chat) =
+            telegram_state::get_telegram_chat(&self.pool, target_chat_id).await?
+        {
+            let person = crate::db::get_person(&self.pool, &chat.person_id).await?;
+            let (user, _, _) = get_or_create_user(
+                &self.pool,
+                ChannelKind::Telegram,
+                &target_chat_id.to_string(),
+                chat.username.as_deref(),
+                person.canonical_name.as_deref(),
             )
-            .bind(self.cfg.owner.canonical_person_id.trim())
-            .fetch_optional(&self.pool)
             .await?;
-            if let Some(linked_external_id) = linked_external_id {
-                (user, person, _) = get_or_create_user(
-                    &self.pool,
-                    ChannelKind::Telegram,
-                    &linked_external_id,
-                    None,
-                    None,
-                )
-                .await?;
-                role = ActorRole::for_identity(
-                    &self.cfg.owner,
-                    &person.id,
-                    Some(user.external_id.as_str()),
-                );
-            }
-        }
-        if role != ActorRole::Owner {
+            (user, person)
+        } else {
+            let (user, person, _) = get_or_create_user(
+                &self.pool,
+                ChannelKind::Telegram,
+                &target_chat_id.to_string(),
+                None,
+                None,
+            )
+            .await?;
+            (user, person)
+        };
+
+        // Не ставим паузу и не пишем override в избранное/чат с самим собой
+        if ActorRole::for_identity(
+            &self.cfg.owner,
+            &peer_person.id,
+            Some(&peer_user.external_id),
+        ) == ActorRole::Owner
+        {
             return Ok(None);
         }
-        if user.trust_score < MEMORY_TRUST_THRESHOLD {
+
+        if peer_user.trust_score < MEMORY_TRUST_THRESHOLD {
             return Ok(None);
         }
+
+        // 3. Сохраняем ручную реплику владелицы в историю собеседника как `assistant` (`owner_override = true`)
         insert_message(
             &self.pool,
             &NewMessage {
-                person_id: &person.id,
-                user_id: &user.id,
+                person_id: &peer_person.id,
+                user_id: &peer_user.id,
                 session_id: None,
                 channel: ChannelKind::Telegram,
                 external_msg_id: None,
                 reply_to_message_id: None,
-                role: "user",
+                role: "assistant",
                 content: text,
                 raw_llm_output: None,
                 reasoning_trace: None,
@@ -633,23 +646,28 @@ impl ChatOrchestrator {
             },
         )
         .await?;
+
+        // 4. Вешаем ручную паузу на `manual_pause_secs` именно на этого собеседника
         let pause_until = timestamp.timestamp() + self.cfg.telegram.manual_pause_secs as i64;
         telegram_state::set_interaction_mode(
             &self.pool,
-            &person.id,
+            &peer_person.id,
             telegram_state::InteractionMode::ManualPause,
             Some(pause_until),
         )
         .await?;
+
+        // 5. Отправляем реплику владелицы в память этого собеседника
         self.memory.enqueue_retain(RetainTask {
-            person_id: person.id.clone(),
-            user_id: user.id,
+            person_id: peer_person.id.clone(),
+            user_id: peer_user.id,
             channel: ChannelKind::Telegram.as_str().to_string(),
             created_at_ts: timestamp.timestamp(),
-            user_text: text.to_string(),
-            assistant_text: String::new(),
+            user_text: String::new(),
+            assistant_text: text.to_string(),
         });
-        Ok(Some(person.id))
+
+        Ok(Some(peer_person.id))
     }
 }
 

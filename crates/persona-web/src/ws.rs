@@ -226,6 +226,11 @@ async fn handle_socket(
                 )
                 .await;
 
+                if resp.bubbles.is_empty() {
+                    let _ =
+                        send_json(&mut socket, json!({ "type": "typing", "active": false })).await;
+                }
+
                 for (idx, bubble) in resp.bubbles.into_iter().enumerate() {
                     if idx > 0 {
                         let _ = send_json(&mut socket, json!({ "type": "typing", "active": true }))

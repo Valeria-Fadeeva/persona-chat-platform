@@ -410,7 +410,7 @@ pub fn render_vcard(card: &ContactCard) -> String {
                 escape_dav_text(clean_tg)
             ));
             lines.push(format!(
-                "X-SOCIALPROFILE;TYPE=telegram:t.me{}",
+                "X-SOCIALPROFILE;TYPE=telegram:https://t.me/{}",
                 escape_dav_text(clean_tg)
             ));
         }
