@@ -50,47 +50,37 @@
 ## Часть 2. Обновление ядра (`crates/persona-core/src/dav_export.rs`)
 
 1. **Поле `birth_date` и vCard `BDAY`:**
-   - Добавить поле `pub birth_date: Option<String>` в структуру `ContactCard` и в запросы `get_or_build_contact_card` / `upsert_contact_card`.
-   - В `render_vcard(card)` при наличии непустого `birth_date` (например, `1995-04-12` или `--04-12`) формировать строку vCard 4.0:
-     - `BDAY:19950412` (или `BDAY:--0412` при отсутствии года).
+   - `ContactCard::birth_date: Option<String>` участвует в `SELECT`/`INSERT` (`get_or_build_contact_card`, `upsert_contact_card`) и в полной замене карточки (`update_contact_card`, `null` очищает поле).
+   - `normalize_birth_date(raw)` проверяет дату через `chrono::NaiveDate` и формирует `BDAY:YYYYMMDD` для `YYYY-MM-DD` либо `BDAY:--MMDD` для `--MM-DD`; невалидный формат строку `BDAY` не добавляет.
 2. **Список собеседников и подписные фиды:**
-   - Добавить функцию `list_all_contacts_with_modes(pool)` для получения списка всех персон (`persons` + `contact_cards` + канальные аккаунты `users` с `tg_username` и `external_id`).
-   - Добавить генераторы общего календаря `render_ics_feed(events: &[CalendarEvent]) -> String` и адресной книги `render_vcf_bundle(cards: &[ContactCard]) -> String` для подписки на мобильных устройствах (iOS / iCloud / DAVx⁵ / Google Calendar).
+   - `list_all_contacts_with_modes(pool) -> Vec<AdminContact>` объединяет `persons`, `contact_cards` и аккаунты `users` (`tg_username`, `external_id`, `last_seen_at`).
+   - `list_all_contact_cards(pool, default_timezone)` и `list_calendar_events(pool)` подготавливают данные для фидов и панели.
+   - `render_ics_feed(&[CalendarEvent])` и `render_vcf_bundle(&[ContactCard])` собирают один `VCALENDAR` / склеенные `VCARD` с общим `DTSTAMP` для подписки на мобильных устройствах.
 3. **CRUD для колеса сфер и задач:**
-   - Реализовать операции `list_wheel_domains`, `create_wheel_domain`, `update_wheel_domain`, `delete_wheel_domain`.
-   - Реализовать операции `list_life_tasks`, `create_life_task`, `update_life_task`, `delete_life_task`.
+   - `list_wheel_domains`, `create_wheel_domain`, `update_wheel_domain`, `delete_wheel_domain` (`WheelDomain`, `NewWheelDomain`); оценки проверяются на диапазон `1..=10`, слаг новых сфер — `custom-<uuid v7>`.
+   - `list_life_tasks`, `create_life_task`, `update_life_task(pool, id, status)`, `delete_life_task`; приоритет проверяется на `1..=3`, статусы — `todo`, `in_progress`, `done`, `archived`.
 
 ---
 
 ## Часть 3. Закрытые REST API эндпоинты и маршруты (`crates/persona-web`)
 
-1. **`GET /admin`**
-   - Отдаёт встроенный `admin.html` с подстановкой `CSP_NONCE` (только через `require_owner_session`, иначе `404 Not Found`).
-2. **`GET /dav/{token}/calendar.ics` и `GET /dav/{token}/contacts.vcf`**
-   - Отдают единый подписной календарь (`Content-Type: text/calendar; charset=utf-8`) и адресную книгу (`Content-Type: text/vcard; charset=utf-8`) при совпадении `token` с `DAV_FEED_TOKEN`, иначе `404 Not Found`.
-3. **`GET /api/v1/admin/contacts`**
-   - Возвращает список всех собеседников: `person_id`, `canonical_name`, `full_name`, `birth_date`, `telegram_username`, `tg_external_id`, `phone`, `email`, `city`, `timezone`, `interests`, `notes`, `detected_gender`, `interaction_mode`, `manual_pause_until`, `last_seen_at`.
-4. **`PUT /api/v1/admin/contacts/{person_id}`**
-   - Обновляет персональные данные контакта и персоны:
-     - поля `contact_cards`: `full_name`, `birth_date`, `telegram_username`, `phone`, `email`, `city`, `timezone`, `interests`, `notes`;
-     - поля `persons`: `canonical_name` (синхронизируется с `full_name`), `detected_gender` (`unknown` | `male` | `female`), `interaction_mode` (`active` | `soft_hold` | `manual_pause` | `blocked`) и сброс/установка `manual_pause_until` (включая кнопку снятия активной паузы).
-5. **`POST /api/v1/admin/import-tg`**
-   - Принимает загрузку файла экспорта Telegram (`result.json` или `.jsonl`, лимит тела для этого маршрута увеличить до `32 МБ` через отдельный `DefaultBodyLimit::max(32 * 1024 * 1024)`), выбранный `mode` (`active` | `soft_hold`) и флаг `use_llm_filter: bool`.
-   - Сохраняет во временный файл, вызывает `import_telegram_history_file(...)` и возвращает JSON-отчёт `ImportStats` (`person_id`, `imported_messages`, `skipped_duplicates`, `extracted_facts`).
-6. **`GET /api/v1/admin/calendar` и `DELETE /api/v1/admin/calendar/{event_id}`**
-   - Возвращает ссылки подписных фидов (`ics_feed_url`, `vcf_feed_url`) и список запланированных/сработавших событий `calendar_events` (с именем собеседника), а также позволяет отменить ожидающее событие (`status = 'cancelled'`).
-   - Создание новых событий через `POST /api/v1/calendar/events` и скачивание `/vcard` / `/ics` также защитить проверкой `require_owner_session`.
-7. **`GET /api/v1/admin/wheel`, `POST /api/v1/admin/wheel`, `PUT /api/v1/admin/wheel/{id}`, `DELETE /api/v1/admin/wheel/{id}`**
-   - Управление пользовательским колесом сфер развития и компетенций.
-8. **`GET /api/v1/admin/tasks`, `POST /api/v1/admin/tasks`, `PUT /api/v1/admin/tasks/{id}`, `DELETE /api/v1/admin/tasks/{id}`**
-   - Управление трекером задач.
+Все маршруты этой части, кроме DAV-фидов, проходят через `require_owner_session`: пустой `owner.canonical_person_id`, отсутствующая/невалидная сессия или чужой `person_id` дают `404`. Все `POST`/`PUT`/`DELETE` дополнительно проверяют `Origin` и `X-CSRF-Token`.
+
+1. **`GET /admin`** отдаёт встроенный `admin.html` с подстановкой `{{CSP_NONCE}}`. Стили и скрипт отдаются отдельными закрытыми маршрутами `GET /admin.css` и `GET /admin.js` (nonce из документа совпадает с CSP страницы). `GET /api/v1/me` возвращает `{ "person_id", "csrf_token" }` для инициализации UI.
+2. **`GET /dav/{token}/calendar.ics` и `GET /dav/{token}/contacts.vcf`** отдают `render_ics_feed` / `render_vcf_bundle` с `Content-Type: text/calendar; charset=utf-8` и `text/vcard; charset=utf-8`. Токен берётся из `DAV_FEED_TOKEN` (или генерируется `Uuid::now_v7()` при старте) и хранится в `WebState`; несовпадение — `404`.
+3. **`GET /api/v1/admin/contacts`** возвращает массив объектов с полями `person_id`, `canonical_name`, `full_name`, `birth_date`, `telegram_username`, `tg_external_id`, `phone`, `email`, `city`, `timezone`, `interests` (массив), `notes`, `detected_gender`, `interaction_mode`, `manual_pause_until`, `last_seen_at`.
+4. **`PUT /api/v1/admin/contacts/{person_id}`** принимает частичный JSON: `full_name`, `birth_date`, `telegram_username`, `phone`, `email`, `city`, `timezone`, `detected_gender`, `interaction_mode`, `interests`, `notes` и `clear_pause: bool`. Переданный `null` очищает поле карточки; `canonical_name` синхронизируется с `full_name`. `detected_gender` — `unknown|male|female`, `interaction_mode` — `active|soft_hold|manual_pause|blocked`. Режим `manual_pause` устанавливает `manual_pause_until = now + 12ч`, остальные режимы сбрасывают его; `clear_pause: true` принудительно ставит `active` и снимает паузу. Некорректная дата рождения или значение перечисления — `400`.
+5. **`POST /api/v1/admin/import-tg`** принимает JSON `{ "content": "<result.json | .jsonl>", "mode": "active" | "soft_hold", "use_llm_filter": bool }` (не multipart). Маршрут имеет собственный `DefaultBodyLimit::max(32 * 1024 * 1024)`. Содержимое пишется во временный `*.jsonl` в `std::env::temp_dir()`, удаляется в любом исходе и передаётся в `import_telegram_history_file(...)`; при `use_llm_filter = false` LLM и MemoryHub не передаются. Ответ — `ImportStats` (`person_id`, `imported_messages`, `skipped_duplicates`, `extracted_facts`).
+6. **`GET /api/v1/admin/calendar`** возвращает `{ "ics_feed_url", "vcf_feed_url", "events": [...] }`; каждый event содержит поля `CalendarEvent` и `person_name`. `DELETE /api/v1/admin/calendar/{event_id}` выставляет `status = 'cancelled'` и отвечает `204`. Скачивание `/api/v1/contacts/{person_id}/vcard`, `/api/v1/calendar/{event_id}/ics` и `POST /api/v1/calendar/events` тоже защищены владельцем (на `POST` — ещё и Origin/CSRF).
+7. **`GET/POST /api/v1/admin/wheel` и `PUT/DELETE /api/v1/admin/wheel/{id}`** управляют сферами; `POST`/`PUT` принимают `{ "title", "current_score", "target_score", "focus_note" }`.
+8. **`GET/POST /api/v1/admin/tasks` и `PUT/DELETE /api/v1/admin/tasks/{id}`** управляют задачами; `POST` принимает `{ "title", "domain_id", "details", "due_at", "priority" }`, `PUT` — частичный `{ "status" }` (кнопка «Готово» отправляет `done`).
 
 ---
 
 ## Часть 4. Интерфейс владельца (`crates/persona-web/assets/admin.html`, `admin.css`, `admin.js`)
 
 Единая адаптивная страница `/admin` (удобная на десктопе и мобильных устройствах) с пятью вкладками:
-1. **«Собеседники»:** поиск/фильтр по имени, `@username` и режиму (`Все`, `Active`, `Soft Hold`, `Manual Pause`, `Blocked`), быстрый переключатель `interaction_mode`, кнопка снятия ручной паузы и модальное окно редактирования всех полей карточки контакта (`full_name`, `birth_date`, `telegram_username`, `phone`, `email`, `city`, `timezone`, `detected_gender`, `interests`, `notes`) + скачивание `.vcf`.
+1. **«Собеседники»:** поиск/фильтр по имени, `@username` и режиму (`Все`, `Active`, `Soft Hold`, `Manual Pause`, `Blocked`), быстрый переключатель `interaction_mode`, кнопка снятия ручной паузы (`clear_pause: true`) и модальное окно редактирования всех полей карточки контакта (`full_name`, `birth_date`, `telegram_username`, `phone`, `email`, `city`, `timezone`, `detected_gender`, `interests`, `notes`) + скачивание `.vcf`.
 2. **«Импорт TG»:** drag-and-drop загрузка `result.json` / `.jsonl`, выбор режима (`Active` / `Soft Hold`), чекбокс LLM-фильтрации фактов и вывод статистики импорта.
 3. **«Календарь»:** блок копирования подписных ссылок `.ics` и `.vcf` для телефона, форма создания напоминания/события и список событий со скачиванием `.ics` и отменой.
 4. **«Колесо сфер»:** визуализация баланса сфер (`current_score / target_score`), быстрое обновление оценки, добавление и удаление пользовательских направлений.
@@ -99,4 +89,6 @@
 ---
 
 ## Часть 5. Проверка
+
 - Выполнить `cargo fmt --all -- --check`, `cargo test --workspace` и `cargo clippy --workspace --all-targets -- -D warnings`.
+- Smoke-проверки: `/admin` без сессии → `404`; `/api/v1/admin/contacts` без сессии → `404`; `/dav/wrong/calendar.ics` → `404`; `/dav/<token>/calendar.ics` и `/contacts.vcf` → `200` с ожидаемыми `Content-Type`; `/api/v1/me` с сессией владельца возвращает `csrf_token`; загрузка `/admin` в браузере без JS-ошибок.

@@ -31,6 +31,7 @@ pub struct WebState {
     pub pool: SqlitePool,
     pub orchestrator: ChatOrchestrator,
     pub security: SecurityGate,
+    pub dav_feed_token: String,
 }
 
 pub type WebError = (StatusCode, axum::Json<Value>);

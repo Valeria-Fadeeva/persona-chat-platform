@@ -9,7 +9,7 @@
 use std::{fs, path::Path};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::sqlite::SqlitePool;
 
@@ -36,7 +36,7 @@ pub struct ImportedMessage {
     pub timestamp: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ImportStats {
     pub person_id: String,
     pub imported_messages: usize,

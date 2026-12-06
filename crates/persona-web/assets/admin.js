@@ -75,6 +75,9 @@
             card.className = "card";
             const title = c.full_name || c.canonical_name || "Без имени";
             const tg = c.telegram_username ? `@${c.telegram_username.replace(/^@/, "")}` : "";
+            const modeOptions = ["active", "soft_hold", "manual_pause", "blocked"]
+                .map((m) => `<option value="${m}"${c.interaction_mode === m ? " selected" : ""}>${escapeHtml(m)}</option>`)
+                .join("");
             card.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <strong>${escapeHtml(title)}</strong>
@@ -82,12 +85,34 @@
             </div>
             <div class="muted" style="margin:6px 0;">${escapeHtml([tg, c.city, c.birth_date].filter(Boolean).join(" • "))}</div>
             <div class="muted">${escapeHtml((c.interests || []).join(", "))}</div>
-            <div style="display:flex;gap:8px;margin-top:12px;">
+            <div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap;">
             <button class="btn secondary edit-contact-btn" type="button">Карточка</button>
             <a class="btn secondary" href="/api/v1/contacts/${encodeURIComponent(c.person_id)}/vcard" download>.vcf</a>
+            <select class="mode-quick" aria-label="Режим взаимодействия">${modeOptions}</select>
+            ${c.interaction_mode === "manual_pause" || c.manual_pause_until ? '<button class="btn secondary clear-pause-btn" type="button">Снять паузу</button>' : ""}
             </div>
             `;
             card.querySelector(".edit-contact-btn").addEventListener("click", () => openContactModal(c));
+            const modeSelect = card.querySelector(".mode-quick");
+            modeSelect.addEventListener("change", async () => {
+                await api(`/api/v1/admin/contacts/${encodeURIComponent(c.person_id)}`, {
+                    method: "PUT",
+                    body: JSON.stringify({ interaction_mode: modeSelect.value }),
+                });
+                showToast("Режим обновлён");
+                await loadContacts();
+            });
+            const clearPauseBtn = card.querySelector(".clear-pause-btn");
+            if (clearPauseBtn) {
+                clearPauseBtn.addEventListener("click", async () => {
+                    await api(`/api/v1/admin/contacts/${encodeURIComponent(c.person_id)}`, {
+                        method: "PUT",
+                        body: JSON.stringify({ clear_pause: true }),
+                    });
+                    showToast("Пауза снята");
+                    await loadContacts();
+                });
+            }
             list.appendChild(card);
         });
     }
@@ -308,7 +333,7 @@
             const item = document.createElement("div");
             item.className = "list-item";
             const due = t.due_at ? new Date(t.due_at * 1000).toLocaleString("ru-RU") : "Без срока";
-            item.innerHTML = `<div> <strong>${escapeHtml(t.title)}</strong> <span class="badge">${escapeHtml(t.status)}</span> <div class="muted">${escapeHtml(due)} • ${escapeHtml(t.details || "")}</div> </div> <div style="display:flex;gap:8px;"> ${t.status !== "done" ?Готово: ""} <button class="btn danger del-tk-btn" type="button">✕</button> </div>`;
+            item.innerHTML = `<div> <strong>${escapeHtml(t.title)}</strong> <span class="badge">${escapeHtml(t.status)}</span> <div class="muted">${escapeHtml(due)} • ${escapeHtml(t.details || "")}</div> </div> <div style="display:flex;gap:8px;"> ${t.status !== "done" ? '<button class="btn secondary done-tk-btn" type="button">Готово</button>' : ""} <button class="btn danger del-tk-btn" type="button">✕</button> </div>`;
             const doneBtn = item.querySelector(".done-tk-btn");
             if (doneBtn) {
                 doneBtn.addEventListener("click", async () => {

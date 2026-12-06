@@ -19,7 +19,7 @@ use anyhow::Context;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use clap::{Parser, Subcommand};
 use persona_core::{
@@ -30,6 +30,7 @@ use persona_core::{
 use persona_security::rate_limit::SecurityGate;
 use rand::Rng;
 use tracing::info;
+use uuid::Uuid;
 
 use crate::state::WebState;
 
@@ -145,17 +146,64 @@ async fn main() -> anyhow::Result<()> {
     let bind_host = cfg.server.bind_host.clone();
     let bind_port = cfg.server.bind_port;
 
+    let dav_feed_token = std::env::var("DAV_FEED_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
     let state = Arc::new(WebState {
         cfg: Arc::new(cfg),
         pool,
         orchestrator,
         security,
+        dav_feed_token,
     });
 
     let app = Router::new()
         .route("/", get(handlers::index_page))
         .route("/favicon.ico", get(handlers::favicon))
         .route("/assets/{*path}", get(handlers::static_asset))
+        .route("/admin", get(handlers::admin_page))
+        .route("/admin.css", get(handlers::admin_css))
+        .route("/admin.js", get(handlers::admin_script))
+        .route("/api/v1/me", get(handlers::me))
+        .route(
+            "/dav/{token}/calendar.ics",
+            get(handlers::dav_calendar_feed),
+        )
+        .route(
+            "/dav/{token}/contacts.vcf",
+            get(handlers::dav_contacts_feed),
+        )
+        .route("/api/v1/admin/contacts", get(handlers::admin_contacts))
+        .route(
+            "/api/v1/admin/contacts/{person_id}",
+            put(handlers::admin_update_contact),
+        )
+        .route(
+            "/api/v1/admin/import-tg",
+            post(handlers::admin_import_tg).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/api/v1/admin/calendar", get(handlers::admin_calendar))
+        .route(
+            "/api/v1/admin/calendar/{event_id}",
+            delete(handlers::admin_cancel_event),
+        )
+        .route(
+            "/api/v1/admin/wheel",
+            get(handlers::admin_list_wheel).post(handlers::admin_create_wheel),
+        )
+        .route(
+            "/api/v1/admin/wheel/{id}",
+            put(handlers::admin_update_wheel).delete(handlers::admin_delete_wheel),
+        )
+        .route(
+            "/api/v1/admin/tasks",
+            get(handlers::admin_list_tasks).post(handlers::admin_create_task),
+        )
+        .route(
+            "/api/v1/admin/tasks/{id}",
+            put(handlers::admin_update_task).delete(handlers::admin_delete_task),
+        )
         .route(
             "/api/v1/session/challenge",
             post(handlers::session_challenge),
