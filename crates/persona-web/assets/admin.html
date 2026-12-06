@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Панель управления — Персональный ассистент</title>
+  <link rel="stylesheet" href="/admin.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="dot"></span>
+      <h1>Панель управления</h1>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="contacts">Собеседники</button>
+      <button class="tab" data-tab="import">Импорт TG</button>
+      <button class="tab" data-tab="calendar">Календарь</button>
+      <button class="tab" data-tab="wheel">Колесо сфер</button>
+      <button class="tab" data-tab="tasks">Задачи</button>
+    </nav>
+    <a class="back-link" href="/">← В чат</a>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Вкладка 1: Собеседники и карточки -->
+    <section id="tab-contacts" class="panel active">
+      <div class="toolbar">
+        <input id="contact-search" type="search" placeholder="Поиск по имени, @username или городу..." />
+        <select id="contact-mode-filter">
+          <option value="all">Все режимы</option>
+          <option value="active">Active</option>
+          <option value="soft_hold">Soft Hold</option>
+          <option value="manual_pause">Manual Pause</option>
+          <option value="blocked">Blocked</option>
+        </select>
+      </div>
+      <div id="contacts-list" class="card-grid"></div>
+    </section>
+
+    <!-- Модальное окно редактирования карточки контакта -->
+    <div id="contact-modal" class="modal hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>Карточка контакта</h2>
+          <button id="modal-close" class="icon-btn" type="button">✕</button>
+        </div>
+        <form id="contact-form">
+          <input type="hidden" id="cf-person-id" />
+          <div class="form-grid">
+            <label>Имя / ФИО<input type="text" id="cf-full-name" /></label>
+            <label>Дата рождения<input type="date" id="cf-birth-date" /></label>
+            <label>Telegram @username<input type="text" id="cf-tg-username" /></label>
+            <label>Телефон<input type="tel" id="cf-phone" /></label>
+            <label>Email<input type="email" id="cf-email" /></label>
+            <label>Город<input type="text" id="cf-city" /></label>
+            <label>Часовой пояс<input type="text" id="cf-timezone" placeholder="Asia/Yekaterinburg" /></label>
+            <label>Пол
+              <select id="cf-gender">
+                <option value="unknown">Не указан</option>
+                <option value="female">Женский</option>
+                <option value="male">Мужской</option>
+              </select>
+            </label>
+            <label>Режим общения
+              <select id="cf-mode">
+                <option value="active">Active</option>
+                <option value="soft_hold">Soft Hold</option>
+                <option value="manual_pause">Manual Pause</option>
+                <option value="blocked">Blocked</option>
+              </select>
+            </label>
+          </div>
+          <label class="full-row">Интересы (через запятую)
+            <input type="text" id="cf-interests" placeholder="программирование, бег, книги" />
+          </label>
+          <label class="full-row">Заметки
+            <textarea id="cf-notes" rows="3"></textarea>
+          </label>
+          <div class="modal-actions">
+            <a id="cf-download-vcf" class="btn secondary" href="#" download>Скачать .vcf</a>
+            <button type="submit" class="btn primary">Сохранить</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Вкладка 2: Импорт Telegram -->
+    <section id="tab-import" class="panel">
+      <div class="box">
+        <h2>Загрузка экспорта Telegram (result.json / .jsonl)</h2>
+        <div id="drop-zone" class="drop-zone">
+          <p>Перетащите файл <code>result.json</code> или <code>.jsonl</code> сюда или нажмите для выбора</p>
+          <input id="tg-file-input" type="file" accept=".json,.jsonl" hidden />
+          <span id="selected-file-name" class="muted">Файл не выбран</span>
+        </div>
+        <div class="form-row">
+          <label>Режим для собеседника
+            <select id="import-mode">
+              <option value="active">Active (обычное общение)</option>
+              <option value="soft_hold">Soft Hold (сдержанные границы)</option>
+            </select>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="import-llm-filter" checked />
+            Извлечь факты и заполнить карточку через LLM
+          </label>
+        </div>
+        <button id="btn-run-import" class="btn primary" type="button">Импортировать диалог</button>
+        <pre id="import-result" class="result-box hidden"></pre>
+      </div>
+    </section>
+
+    <!-- Вкладка 3: Календарь и синхронизация -->
+    <section id="tab-calendar" class="panel">
+      <div class="box">
+        <h2>Синхронизация с телефоном (CalDAV / CardDAV подписка)</h2>
+        <p class="muted">Добавьте эти ссылки как подписной календарь или адресную книгу на iOS / Android (DAVx⁵):</p>
+        <div class="feed-row">
+          <span>Календарь (.ics):</span>
+          <input id="feed-ics-url" type="text" readonly />
+          <button class="btn secondary copy-btn" data-target="feed-ics-url" type="button">Копировать</button>
+        </div>
+        <div class="feed-row">
+          <span>Контакты (.vcf):</span>
+          <input id="feed-vcf-url" type="text" readonly />
+          <button class="btn secondary copy-btn" data-target="feed-vcf-url" type="button">Копировать</button>
+        </div>
+      </div>
+
+      <div class="box">
+        <h2>Новое напоминание или событие</h2>
+        <form id="event-form" class="form-grid">
+          <label>Собеседник (опционально)
+            <select id="ev-person-id">
+              <option value="">— Личное напоминание —</option>
+            </select>
+          </label>
+          <label>Тип события
+            <select id="ev-type">
+              <option value="followup_ping">Проактивный пинг собеседнику</option>
+              <option value="shared_meeting">Общая встреча</option>
+              <option value="owner_reminder">Личное напоминание</option>
+            </select>
+          </label>
+          <label>Заголовок<input type="text" id="ev-title" required /></label>
+          <label>Дата и время срабатывания<input type="datetime-local" id="ev-trigger-at" required /></label>
+          <label class="full-row">Подсказка контекста для ассистента
+            <input type="text" id="ev-hint" placeholder="О чём именно поинтересоваться или напомнить" />
+          </label>
+          <div class="full-row">
+            <button type="submit" class="btn primary">Создать событие</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="calendar-list" class="list-stack"></div>
+    </section>
+
+    <!-- Вкладка 4: Колесо сфер развития -->
+    <section id="tab-wheel" class="panel">
+      <div class="box">
+        <h2>Добавить новую сферу развития</h2>
+        <form id="wheel-add-form" class="form-grid">
+          <label>Название сферы<input type="text" id="wh-title" required placeholder="Например: Иностранный язык" /></label>
+          <label>Текущий уровень (1–10)<input type="number" id="wh-current" min="1" max="10" value="5" required /></label>
+          <label>Целевой уровень (1–10)<input type="number" id="wh-target" min="1" max="10" value="8" required /></label>
+          <label class="full-row">Текущий фокус / критерий прогресса
+            <input type="text" id="wh-note" placeholder="Конкретные шаги на ближайший период" />
+          </label>
+          <div class="full-row">
+            <button type="submit" class="btn primary">Добавить сферу</button>
+          </div>
+        </form>
+      </div>
+      <div id="wheel-list" class="card-grid"></div>
+    </section>
+
+    <!-- Вкладка 5: Трекер задач -->
+    <section id="tab-tasks" class="panel">
+      <div class="box">
+        <h2>Новая задача</h2>
+        <form id="task-add-form" class="form-grid">
+          <label>Задача<input type="text" id="tk-title" required /></label>
+          <label>Сфера развития
+            <select id="tk-domain-id">
+              <option value="">— Без привязки —</option>
+            </select>
+          </label>
+          <label>Приоритет
+            <select id="tk-priority">
+              <option value="1">Высокий</option>
+              <option value="2" selected>Средний</option>
+              <option value="3">Низкий</option>
+            </select>
+          </label>
+          <label>Срок (опционально)<input type="datetime-local" id="tk-due-at" /></label>
+          <label class="full-row">Детали / заметка<input type="text" id="tk-details" /></label>
+          <div class="full-row">
+            <button type="submit" class="btn primary">Добавить задачу</button>
+          </div>
+        </form>
+      </div>
+      <div id="tasks-list" class="list-stack"></div>
+    </section>
+  </main>
+
+  <script nonce="{{CSP_NONCE}}" src="/admin.js"></script>
+</body>
+</html>
