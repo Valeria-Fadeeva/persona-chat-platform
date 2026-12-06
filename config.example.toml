@@ -110,6 +110,12 @@ ban_trust_threshold = 15
 rate_limit_per_ip_per_min = 30
 rate_limit_per_session_per_min = 15
 
+[owner]
+# Канонический person_id владельца; пустое значение = проверка отключена.
+canonical_person_id = ""
+# Telegram user_id владельца; 0 = проверка отключена.
+telegram_user_id = 0
+
 [telegram]
 enabled = false
 session_db_path = "/var/lib/persona-chat-platform/data/telegram_session.sqlite"
@@ -117,3 +123,9 @@ debounce_min_secs = 5
 debounce_max_secs = 8
 sleep_start_hour = 1
 sleep_end_hour = 8
+# Имена env-переменных: сами секреты в конфиг не пишем.
+bot_token_env = "TELEGRAM_BOT_TOKEN"
+api_id_env = "TELEGRAM_API_ID"
+api_hash_env = "TELEGRAM_API_HASH"
+phone_env = "TELEGRAM_PHONE"
+manual_pause_secs = 300

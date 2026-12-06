@@ -93,6 +93,7 @@ pub struct NewMessage<'a> {
     pub reasoning_mode: Option<&'a str>,
     pub latency_ms: Option<i64>,
     pub tokens_out: Option<i64>,
+    pub owner_override: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -264,8 +265,8 @@ pub async fn insert_message(pool: &SqlitePool, msg: &NewMessage<'_>) -> CoreResu
     let res = sqlx::query(
         "INSERT INTO messages (person_id, user_id, session_id, channel, external_msg_id, \
          reply_to_message_id, role, content, raw_llm_output, reasoning_trace, reasoning_mode, \
-         latency_ms, tokens_out, created_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+         latency_ms, tokens_out, owner_override, created_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
     )
     .bind(msg.person_id)
     .bind(msg.user_id)
@@ -280,6 +281,7 @@ pub async fn insert_message(pool: &SqlitePool, msg: &NewMessage<'_>) -> CoreResu
     .bind(msg.reasoning_mode)
     .bind(msg.latency_ms)
     .bind(msg.tokens_out)
+    .bind(msg.owner_override)
     .bind(now_iso())
     .execute(pool)
     .await?;

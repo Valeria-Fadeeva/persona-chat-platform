@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqlitePool;
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, OwnerConfig},
     db::{
         ChannelKind, MessageRecord, NewMessage, fetch_message_by_id, fetch_recent_messages,
         get_or_create_user, insert_message, update_person_gender,
@@ -27,13 +27,66 @@ use crate::{
     identity_linker::{LinkOutcome, extract_and_store_tg_handle, resolve_telegram_identity},
     llm_client::LlmClient,
     memory_clients::{MemoryHub, RetainTask},
+    telegram_state,
     text::truncate_chars,
     time_context::current_time_prompt_value,
 };
 
 use regex::Regex;
 
-/// Сколько последних реплик остаётся дословно при компакции контекста.
+/// Маркер осознанного молчания: если модель вернула его, ответ не отправляется.
+pub const NO_REPLY_TOKEN: &str = "[[NO_REPLY]]";
+
+/// Инструкция добавляется только для собеседников, чтобы не менять промпт владельца.
+const NO_REPLY_INSTRUCTION: &str = "\n\n[Если отвечать не нужно, выведи ровно [[NO_REPLY]] и ничего больше. Это осознанное молчание, не отказ.]";
+
+/// Мягкие личные границы собеседника без агрессии.
+const SOFT_HOLD_INSTRUCTION: &str = "\n\n[Режим мягких границ: отвечай кратко и без навязчивости; если тема закрыта, используй [[NO_REPLY]].]";
+
+/// Порог доверия для записи реплик в долговременную память (AGENTS.md).
+const MEMORY_TRUST_THRESHOLD: i32 = 70;
+
+/// Роль отправителя в текущем ходе диалога.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorRole {
+    Owner,
+    Interlocutor,
+}
+
+impl ActorRole {
+    /// Значение заголовка `X-Actor-Role` для `ai-gateway`.
+    pub fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Interlocutor => "interlocutor",
+        }
+    }
+
+    /// Владелец определяется каноническим `person_id` или Telegram `user_id`.
+    pub fn for_identity(
+        owner: &OwnerConfig,
+        person_id: &str,
+        telegram_user_id: Option<&str>,
+    ) -> Self {
+        let by_person =
+            !owner.canonical_person_id.is_empty() && owner.canonical_person_id == person_id;
+        let by_telegram = owner.telegram_user_id != 0
+            && telegram_user_id
+                .and_then(|id| id.trim().parse::<i64>().ok())
+                .is_some_and(|id| id == owner.telegram_user_id);
+        if by_person || by_telegram {
+            Self::Owner
+        } else {
+            Self::Interlocutor
+        }
+    }
+}
+
+/// Осознанное молчание: ровно маркер или маркер в начале ответа.
+pub fn is_no_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == NO_REPLY_TOKEN || trimmed.starts_with(NO_REPLY_TOKEN)
+}
 const RECENT_MESSAGES_LIMIT: usize = 6;
 
 /// Потолок одной реплики истории и reasoning-следа в промпте (защита от копипасты и спама).
@@ -145,6 +198,7 @@ pub struct TurnResponse {
     pub user_id: String,
     pub user_message_id: i64,
     pub bubbles: Vec<OutgoingBubble>,
+    pub should_send: bool,
 }
 
 #[derive(Clone)]
@@ -255,6 +309,17 @@ impl ChatOrchestrator {
             }
         }
 
+        // Роль определяется после сквозного связывания: владелец может быть слит в канонический профиль.
+        let role = ActorRole::for_identity(
+            &self.cfg.owner,
+            &person.id,
+            if turn.channel == ChannelKind::Telegram {
+                Some(user.external_id.as_str())
+            } else {
+                None
+            },
+        );
+
         // 2. Извлечение упомянутого @username и обновление детектора пола
         let _ = extract_and_store_tg_handle(
             &self.pool,
@@ -295,6 +360,7 @@ impl ChatOrchestrator {
                 reasoning_mode: None,
                 latency_ms: None,
                 tokens_out: None,
+                owner_override: false,
             },
         )
         .await?;
@@ -335,13 +401,22 @@ impl ChatOrchestrator {
 
         let current_time = current_time_prompt_value(&self.cfg.persona)?;
         let template = self.load_system_prompt_template()?;
-        let system_prompt = template
+        let mut system_prompt = template
             .replace(
                 "{{gender_instruction}}",
                 person.detected_gender.prompt_instruction(),
             )
             .replace("{{current_time}}", &current_time)
             .replace("{{memory_context}}", &memory_context);
+        let interaction_mode = telegram_state::get_interaction_mode(&self.pool, &person.id)
+            .await
+            .unwrap_or(telegram_state::InteractionMode::Active);
+        if role == ActorRole::Interlocutor {
+            system_prompt.push_str(NO_REPLY_INSTRUCTION);
+            if interaction_mode == telegram_state::InteractionMode::SoftHold {
+                system_prompt.push_str(SOFT_HOLD_INSTRUCTION);
+            }
+        }
 
         let mut history: Vec<MessageRecord> = fetch_recent_messages(&self.pool, &person.id, 30)
             .await?
@@ -402,6 +477,7 @@ impl ChatOrchestrator {
         let generated = self
             .llm
             .generate_reply(
+                role,
                 &person.id,
                 &system_prompt,
                 &effective_history,
@@ -412,9 +488,16 @@ impl ChatOrchestrator {
             )
             .await?;
 
+        // Осознанное молчание доступно только собеседнику; владелец всегда получает ответ.
+        let should_send = role == ActorRole::Owner
+            || !generated
+                .bubbles
+                .first()
+                .is_some_and(|text| is_no_reply(text));
+        let reply_bubbles: &[String] = if should_send { &generated.bubbles } else { &[] };
         // 7. Запись каждого бабла ответа в SQLite WAL
-        let mut out_bubbles = Vec::with_capacity(generated.bubbles.len());
-        for (idx, bubble_text) in generated.bubbles.iter().enumerate() {
+        let mut out_bubbles = Vec::with_capacity(reply_bubbles.len());
+        for (idx, bubble_text) in reply_bubbles.iter().enumerate() {
             let delay_ms = generated.typing_delays_ms.get(idx).copied().unwrap_or(1200);
             let msg_id = insert_message(
                 &self.pool,
@@ -440,6 +523,7 @@ impl ChatOrchestrator {
                     reasoning_mode: Some(generated.mode.as_str()),
                     latency_ms: Some(generated.latency_ms),
                     tokens_out: generated.tokens_out,
+                    owner_override: false,
                 },
             )
             .await?;
@@ -453,7 +537,7 @@ impl ChatOrchestrator {
         }
 
         // 8. Memory Write Guard: в Hindsight и Qdrant пишем только проверенные реплики без секретов
-        let full_reply = generated.bubbles.join(" ");
+        let full_reply = reply_bubbles.join(" ");
         if turn.passed_input_guard
             && user.trust_score >= self.cfg.security.pow_elevated_trust_threshold
             && !full_reply.trim().is_empty()
@@ -476,7 +560,96 @@ impl ChatOrchestrator {
             user_id: user.id,
             user_message_id: user_msg_id,
             bubbles: out_bubbles,
+            should_send,
         })
+    }
+
+    /// Записать реплику владельца из Userbot: без ответа модели, но с пометкой `owner_override`.
+    /// Возвращает `Some(person_id)` владельца при успешной записи.
+    pub async fn record_owner_override(
+        &self,
+        external_user_id: &str,
+        text: &str,
+        timestamp: DateTime<Utc>,
+    ) -> CoreResult<Option<String>> {
+        let (mut user, mut person, _) = get_or_create_user(
+            &self.pool,
+            ChannelKind::Telegram,
+            external_user_id,
+            None,
+            None,
+        )
+        .await?;
+        let mut role =
+            ActorRole::for_identity(&self.cfg.owner, &person.id, Some(user.external_id.as_str()));
+        if role != ActorRole::Owner && !self.cfg.owner.canonical_person_id.trim().is_empty() {
+            // Владелец может быть задан только каноническим person_id: находим его Telegram-аккаунт.
+            let linked_external_id: Option<String> = sqlx::query_scalar(
+                "SELECT external_id FROM users WHERE person_id = ?1 AND channel = 'telegram' \
+                 ORDER BY last_seen_at DESC LIMIT 1",
+            )
+            .bind(self.cfg.owner.canonical_person_id.trim())
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(linked_external_id) = linked_external_id {
+                (user, person, _) = get_or_create_user(
+                    &self.pool,
+                    ChannelKind::Telegram,
+                    &linked_external_id,
+                    None,
+                    None,
+                )
+                .await?;
+                role = ActorRole::for_identity(
+                    &self.cfg.owner,
+                    &person.id,
+                    Some(user.external_id.as_str()),
+                );
+            }
+        }
+        if role != ActorRole::Owner {
+            return Ok(None);
+        }
+        if user.trust_score < MEMORY_TRUST_THRESHOLD {
+            return Ok(None);
+        }
+        insert_message(
+            &self.pool,
+            &NewMessage {
+                person_id: &person.id,
+                user_id: &user.id,
+                session_id: None,
+                channel: ChannelKind::Telegram,
+                external_msg_id: None,
+                reply_to_message_id: None,
+                role: "user",
+                content: text,
+                raw_llm_output: None,
+                reasoning_trace: None,
+                reasoning_mode: None,
+                latency_ms: None,
+                tokens_out: None,
+                owner_override: true,
+            },
+        )
+        .await?;
+        let pause_until = timestamp.timestamp() + self.cfg.telegram.manual_pause_secs as i64;
+        telegram_state::set_interaction_mode(
+            &self.pool,
+            &person.id,
+            telegram_state::InteractionMode::ManualPause,
+            Some(pause_until),
+        )
+        .await?;
+        self.memory.enqueue_retain(RetainTask {
+            person_id: person.id.clone(),
+            user_id: user.id,
+            channel: ChannelKind::Telegram.as_str().to_string(),
+            created_at_ts: timestamp.timestamp(),
+            user_text: text.to_string(),
+            assistant_text: String::new(),
+        });
+        Ok(Some(person.id))
     }
 }
 
@@ -508,5 +681,42 @@ mod tests {
         assert_eq!(should_compact(101, 100, 10, 6), Some(4));
         assert_eq!(should_compact(200, 100, 4, 6), None);
         assert_eq!(should_compact(200, 100, 8, 6), Some(2));
+    }
+
+    #[test]
+    fn owner_role_matches_canonical_id_or_telegram_id() {
+        let owner = OwnerConfig {
+            canonical_person_id: "canonical".into(),
+            telegram_user_id: 42,
+        };
+        assert_eq!(
+            ActorRole::for_identity(&owner, "canonical", Some("999")),
+            ActorRole::Owner
+        );
+        assert_eq!(
+            ActorRole::for_identity(&owner, "other", Some("42")),
+            ActorRole::Owner
+        );
+        assert_eq!(
+            ActorRole::for_identity(&owner, "other", Some("43")),
+            ActorRole::Interlocutor
+        );
+        assert_eq!(
+            ActorRole::for_identity(&owner, "other", None),
+            ActorRole::Interlocutor
+        );
+        assert_eq!(
+            ActorRole::for_identity(&OwnerConfig::default(), "canonical", Some("42")),
+            ActorRole::Interlocutor
+        );
+    }
+
+    #[test]
+    fn no_reply_accepts_only_token_or_prefix() {
+        assert!(is_no_reply("[[NO_REPLY]]"));
+        assert!(is_no_reply("  [[NO_REPLY]]\n"));
+        assert!(is_no_reply("[[NO_REPLY]] потом подумаю"));
+        assert!(!is_no_reply("думаю… [[NO_REPLY]]"));
+        assert!(!is_no_reply(""));
     }
 }

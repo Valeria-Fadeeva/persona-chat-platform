@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     pub memory: MemoryConfig,
     pub identity_linker: IdentityLinkerConfig,
+    #[serde(default)]
+    pub owner: OwnerConfig,
     pub security: SecurityConfig,
     pub telegram: TelegramConfig,
 }
@@ -277,6 +279,16 @@ pub struct SecurityConfig {
     pub rate_limit_per_session_per_min: u32,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerConfig {
+    /// Канонический `person_id` владельца из `persons`; пустое значение отключает проверку.
+    pub canonical_person_id: String,
+    /// Telegram `user_id` владельца; `0` означает, что проверка не применяется.
+    #[serde(default)]
+    pub telegram_user_id: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
@@ -286,6 +298,39 @@ pub struct TelegramConfig {
     pub debounce_max_secs: u64,
     pub sleep_start_hour: u32,
     pub sleep_end_hour: u32,
+    #[serde(default)]
+    pub bot_token_env: Option<String>,
+    #[serde(default)]
+    pub api_id_env: Option<String>,
+    #[serde(default)]
+    pub api_hash_env: Option<String>,
+    #[serde(default)]
+    pub phone_env: Option<String>,
+    #[serde(default = "default_manual_pause_secs")]
+    pub manual_pause_secs: u64,
+}
+
+fn default_manual_pause_secs() -> u64 {
+    300
+}
+
+impl TelegramConfig {
+    /// Прочитать секрет по имени env-переменной, не помещая значение в конфиг и логи.
+    pub fn resolve_secret(env_name: Option<&str>, label: &str) -> CoreResult<String> {
+        let name = env_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| CoreError::Config(format!("{label}: не задано имя env-переменной")))?;
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                CoreError::Config(format!(
+                    "{label}: env-переменная '{name}' пуста или не задана"
+                ))
+            })
+    }
 }
 
 impl AppConfig {
@@ -334,6 +379,11 @@ impl AppConfig {
         if self.identity_linker.auto_link_threshold < 0.90 {
             return Err(CoreError::Config(
                 "auto_link_threshold должен быть >= 0.90 для защиты от захвата профиля".into(),
+            ));
+        }
+        if self.telegram.manual_pause_secs == 0 {
+            return Err(CoreError::Config(
+                "telegram.manual_pause_secs должен быть > 0".into(),
             ));
         }
         Ok(())
@@ -393,5 +443,47 @@ mod tests {
         }
         cfg.llm.compaction_threshold_ratio = 1.0;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn telegram_secrets_are_referenced_by_env_names_only() {
+        let cfg = AppConfig::load(&example_path()).expect("load example config");
+        assert!(cfg.owner.canonical_person_id.is_empty());
+        assert_eq!(cfg.owner.telegram_user_id, 0);
+        assert_eq!(
+            cfg.telegram.bot_token_env.as_deref(),
+            Some("TELEGRAM_BOT_TOKEN")
+        );
+        assert_eq!(cfg.telegram.api_id_env.as_deref(), Some("TELEGRAM_API_ID"));
+        assert_eq!(
+            cfg.telegram.api_hash_env.as_deref(),
+            Some("TELEGRAM_API_HASH")
+        );
+        assert_eq!(cfg.telegram.phone_env.as_deref(), Some("TELEGRAM_PHONE"));
+        assert_eq!(cfg.telegram.manual_pause_secs, 300);
+    }
+
+    #[test]
+    fn owner_and_telegram_defaults_apply_when_fields_omitted() {
+        let raw = std::fs::read_to_string(example_path()).expect("read example config");
+        let stripped = raw
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("[owner]")
+                    && !trimmed.starts_with("canonical_person_id")
+                    && !trimmed.starts_with("telegram_user_id")
+                    && !trimmed.starts_with("bot_token_env")
+                    && !trimmed.starts_with("api_id_env")
+                    && !trimmed.starts_with("api_hash_env")
+                    && !trimmed.starts_with("phone_env")
+                    && !trimmed.starts_with("manual_pause_secs")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg: AppConfig = toml::from_str(&stripped).expect("parse config without owner fields");
+        cfg.validate().expect("defaults must validate");
+        assert!(cfg.owner.canonical_person_id.is_empty());
+        assert_eq!(cfg.telegram.manual_pause_secs, 300);
     }
 }

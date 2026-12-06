@@ -12,11 +12,31 @@ use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, Utc};
 use rand::RngExt;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::sleep};
+
+/// Тип чата Telegram, совместимый с `telegram_chats.channel_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgChatType {
+    Private,
+    Group,
+    Channel,
+}
+
+impl TgChatType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Group => "group",
+            Self::Channel => "channel",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingTgMessage {
     pub tg_user_id: String,
+    pub chat_id: i64,
+    pub channel_type: TgChatType,
     pub tg_username: Option<String>,
     pub display_name: Option<String>,
     pub external_msg_id: i64,
@@ -29,6 +49,8 @@ pub struct PendingTgMessage {
 pub struct MergedTgBatch {
     pub tg_user_id: String,
     pub tg_username: Option<String>,
+    pub chat_id: i64,
+    pub channel_type: TgChatType,
     pub display_name: Option<String>,
     pub last_external_msg_id: i64,
     pub reply_to_external_id: Option<i64>,
@@ -42,7 +64,7 @@ struct UserBuffer {
 }
 
 pub struct TgDebouncer {
-    buffers: Mutex<HashMap<String, UserBuffer>>,
+    buffers: Mutex<HashMap<(i64, String), UserBuffer>>,
     min_delay: Duration,
     max_delay: Duration,
 }
@@ -67,7 +89,7 @@ impl TgDebouncer {
     /// Добавить сообщение в буфер и дождаться тишины. Возвращает `Some(batch)`,
     /// только если за время ожидания не пришло новых сообщений от этого пользователя.
     pub async fn push_and_wait(&self, msg: PendingTgMessage) -> Option<MergedTgBatch> {
-        let user_key = msg.tg_user_id.clone();
+        let user_key = (msg.chat_id, msg.tg_user_id.clone());
         let current_gen = {
             let mut map = self.buffers.lock().await;
             let entry = map.entry(user_key.clone()).or_insert_with(|| UserBuffer {
@@ -79,12 +101,12 @@ impl TgDebouncer {
             entry.generation
         };
 
-        tokio::time::sleep(self.random_window()).await;
+        sleep(self.random_window()).await;
 
         let mut map = self.buffers.lock().await;
         let entry = map.get(&user_key)?;
         if entry.generation != current_gen {
-            // Пришло более свежее сообщение — этот таск уступает место последнему
+            // Пришло более свежее сообщение — этот таск уступает место последнему.
             return None;
         }
 
@@ -104,6 +126,8 @@ impl TgDebouncer {
             tg_user_id: first.tg_user_id,
             tg_username: last.tg_username.or(first.tg_username),
             display_name: last.display_name.or(first.display_name),
+            chat_id: first.chat_id,
+            channel_type: first.channel_type,
             last_external_msg_id: last.external_msg_id,
             reply_to_external_id: reply_to,
             combined_text,
@@ -126,6 +150,8 @@ mod tests {
         let t1 = tokio::spawn(async move {
             d1.push_and_wait(PendingTgMessage {
                 tg_user_id: "1001".into(),
+                chat_id: -100500,
+                channel_type: TgChatType::Private,
                 tg_username: Some("alex".into()),
                 display_name: Some("Alex".into()),
                 external_msg_id: 10,
@@ -140,6 +166,8 @@ mod tests {
         let t2 = tokio::spawn(async move {
             d2.push_and_wait(PendingTgMessage {
                 tg_user_id: "1001".into(),
+                chat_id: -100500,
+                channel_type: TgChatType::Private,
                 tg_username: Some("alex".into()),
                 display_name: Some("Alex".into()),
                 external_msg_id: 11,

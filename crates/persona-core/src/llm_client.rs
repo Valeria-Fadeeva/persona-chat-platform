@@ -16,6 +16,7 @@ use crate::{
     db::MessageRecord,
     error::{CoreError, CoreResult},
     gender_detector::Gender,
+    orchestrator::ActorRole,
     output_guard::{
         has_prompt_or_infra_leak, split_into_bubbles, strip_thoughts_and_roleplay,
         violates_neutral_gender,
@@ -128,6 +129,7 @@ impl LlmClient {
         let system_prompt = "Сожми диалог в краткий список фактов и договорённостей. Только факты, без обращения к собеседнику.".to_string();
         let (raw, _trace, _tokens) = self
             .send_completion(
+                None,
                 person_id,
                 &system_prompt,
                 &[],
@@ -150,6 +152,7 @@ impl LlmClient {
     #[allow(clippy::too_many_arguments)]
     pub async fn generate_reply(
         &self,
+        role: ActorRole,
         person_id: &str,
         system_prompt: &str,
         history: &[MessageRecord],
@@ -163,6 +166,7 @@ impl LlmClient {
 
         let (mut raw_text, mut trace, mut tokens_out, mut degraded) = self
             .complete_with_budget(
+                Some(role),
                 person_id,
                 system_prompt,
                 history,
@@ -180,6 +184,7 @@ impl LlmClient {
             active_mode = ReasoningMode::None;
             let (fb_raw, fb_trace, fb_tok, fb_degraded) = self
                 .complete_with_budget(
+                    Some(role),
                     person_id,
                     system_prompt,
                     history,
@@ -201,6 +206,7 @@ impl LlmClient {
             active_mode = ReasoningMode::None;
             let (gg_raw, gg_trace, gg_tok, gg_degraded) = self
                 .complete_with_budget(
+                    Some(role),
                     person_id,
                     system_prompt,
                     history,
@@ -262,6 +268,7 @@ impl LlmClient {
     #[allow(clippy::too_many_arguments)]
     async fn complete_with_budget(
         &self,
+        role: Option<ActorRole>,
         person_id: &str,
         system_prompt: &str,
         history: &[MessageRecord],
@@ -272,6 +279,7 @@ impl LlmClient {
     ) -> CoreResult<(String, Option<String>, Option<i64>, bool)> {
         match self
             .send_completion(
+                role,
                 person_id,
                 system_prompt,
                 history,
@@ -291,6 +299,7 @@ impl LlmClient {
                 );
                 match self
                     .send_completion(
+                        role,
                         person_id,
                         system_prompt,
                         &[],
@@ -312,6 +321,7 @@ impl LlmClient {
                         );
                         match self
                             .send_completion(
+                                role,
                                 person_id,
                                 &short_system,
                                 &[],
@@ -347,6 +357,7 @@ impl LlmClient {
     #[allow(clippy::too_many_arguments)]
     async fn send_completion(
         &self,
+        role: Option<ActorRole>,
         person_id: &str,
         system_prompt: &str,
         history: &[MessageRecord],
@@ -439,8 +450,11 @@ impl LlmClient {
             .http
             .post(self.cfg.chat_url())
             .header(&self.cfg.trust_tier_header, &self.cfg.trust_tier_value)
-            .header("X-Session-Id", person_id)
-            .json(&payload);
+            .header("X-Session-Id", person_id);
+        if let Some(role) = role {
+            req = req.header("X-Actor-Role", role.as_header_value());
+        }
+        let mut req = req.json(&payload);
         if let Some(api_key) = self.cfg.resolve_api_key() {
             req = req.bearer_auth(api_key);
         }

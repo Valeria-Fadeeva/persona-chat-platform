@@ -3,13 +3,17 @@
 // This file is part of persona-chat-platform; the full license text is in the LICENSE
 // file and at <https://gnu.org>.
 
-//! Бинарник `persona-tg-bot`: адаптер Telegram Userbot на базе `grammers`,
-//! использующий единый `ChatOrchestrator` и `IdentityLinker` из `persona-core`.
+//! Бинарник `persona-tg-bot`: двухконтурный адаптер Telegram (Bot API + MTProto Userbot)
+//! поверх единого `ChatOrchestrator` из `persona-core`.
 
+mod bot_api;
 mod debouncer;
 mod humanizer;
+mod mtproto;
 
 use std::{
+    collections::HashMap,
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -20,31 +24,38 @@ use clap::Parser;
 use persona_core::{
     config::AppConfig,
     db::{ChannelKind, init_sqlite_pool},
-    orchestrator::{ChatOrchestrator, IncomingTurn},
+    orchestrator::{ActorRole, ChatOrchestrator, IncomingTurn, OutgoingBubble},
+    telegram_state,
 };
 use persona_security::input_guard::{GuardVerdict, inspect_user_input};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::{
-    debouncer::{MergedTgBatch, TgDebouncer},
+    debouncer::{MergedTgBatch, PendingTgMessage, TgDebouncer},
     humanizer::{is_sleep_time, read_reaction_delay},
 };
+
+/// Отложенные сообщения, ждущие окончания ручной паузы. Ключ — `chat_id`.
+pub type PendingPayloads = Arc<Mutex<HashMap<i64, PendingTgMessage>>>;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "persona-tg-bot",
-    about = "Telegram Userbot адаптер для persona-chat-platform"
+    about = "Telegram Bot API + Userbot адаптер для persona-chat-platform"
 )]
 struct Cli {
     #[arg(short, long, default_value = "config.toml")]
     config: PathBuf,
 }
 
-/// Обработать собранную дебаунсером пачку сообщений из Telegram через `ChatOrchestrator`.
-pub async fn process_telegram_batch(
+/// Прогнать пачку через оркестратор. Возвращает канонический `person_id` и баблы.
+///
+/// При `[[NO_REPLY]]` список баблов пуст, а ответ ассистента в БД не пишется.
+pub async fn generate_telegram_reply(
     orchestrator: &ChatOrchestrator,
     batch: MergedTgBatch,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(String, Vec<OutgoingBubble>)> {
     let tz = orchestrator.cfg.persona.parsed_timezone()?;
 
     if is_sleep_time(
@@ -57,7 +68,21 @@ pub async fn process_telegram_batch(
             "persona-tg: ночное окно сна ({}..{}), ответ отложен",
             orchestrator.cfg.telegram.sleep_start_hour, orchestrator.cfg.telegram.sleep_end_hour
         );
-        return Ok(Vec::new());
+        return Ok((String::new(), Vec::new()));
+    }
+    let blocked = match telegram_state::get_telegram_chat(&orchestrator.pool, batch.chat_id).await?
+    {
+        Some(chat) => telegram_state::get_interaction_mode(&orchestrator.pool, &chat.person_id)
+            .await
+            .is_ok_and(|mode| mode == telegram_state::InteractionMode::Blocked),
+        None => false,
+    };
+    if blocked {
+        info!(
+            "persona-tg: чат {} в режиме blocked, ответ не отправляется",
+            batch.chat_id
+        );
+        return Ok((String::new(), Vec::new()));
     }
 
     let clean_text = match inspect_user_input(
@@ -70,7 +95,7 @@ pub async fn process_telegram_batch(
                 "persona-tg: сообщение от {} отклонено InputGuard ({reason})",
                 batch.tg_user_id
             );
-            return Ok(Vec::new());
+            return Ok((String::new(), Vec::new()));
         }
     };
 
@@ -78,11 +103,11 @@ pub async fn process_telegram_batch(
 
     let turn = IncomingTurn {
         channel: ChannelKind::Telegram,
-        external_user_id: batch.tg_user_id,
-        tg_username: batch.tg_username,
-        display_name: batch.display_name,
+        external_user_id: batch.tg_user_id.clone(),
+        tg_username: batch.tg_username.clone(),
+        display_name: batch.display_name.clone(),
         external_msg_id: Some(batch.last_external_msg_id),
-        reply_to_message_id: None,
+        reply_to_message_id: batch.reply_to_external_id,
         session_id: None,
         text: clean_text,
         timestamp: batch.timestamp,
@@ -90,13 +115,130 @@ pub async fn process_telegram_batch(
     };
 
     let resp = orchestrator.process_turn(turn).await?;
-    let mut sent = Vec::with_capacity(resp.bubbles.len());
-    for bubble in resp.bubbles {
-        // В живом MTProto-цикле здесь вызывается `client.action(&chat).typing()`
-        tokio::time::sleep(bubble.typing_duration).await;
-        sent.push(bubble.text);
+    if !resp.should_send {
+        info!(
+            "persona-tg: осознанное молчание для {} ([[NO_REPLY]])",
+            batch.tg_user_id
+        );
+        return Ok((resp.person_id, Vec::new()));
     }
-    Ok(sent)
+    Ok((resp.person_id, resp.bubbles))
+}
+
+/// Совместимая обёртка для вызовов, которым нужны только тексты ответа.
+pub async fn process_telegram_batch(
+    orchestrator: &ChatOrchestrator,
+    batch: MergedTgBatch,
+) -> anyhow::Result<Vec<String>> {
+    let (_person_id, bubbles) = generate_telegram_reply(orchestrator, batch).await?;
+    Ok(bubbles.into_iter().map(|bubble| bubble.text).collect())
+}
+
+/// Отправить сгенерированные баблы и зафиксировать состояние чата/паузу.
+pub async fn deliver_reply<F, Fut>(
+    orchestrator: &ChatOrchestrator,
+    batch: &MergedTgBatch,
+    person_id: &str,
+    bubbles: Vec<OutgoingBubble>,
+    mut send: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(OutgoingBubble) -> Fut,
+    Fut: Future<Output = anyhow::Result<Option<i64>>>,
+{
+    let mut last_bot_msg_id = None;
+    let mut sent_any = false;
+    for bubble in bubbles {
+        if let Some(msg_id) = send(bubble).await? {
+            last_bot_msg_id = Some(msg_id);
+            sent_any = true;
+        }
+    }
+    let role = ActorRole::for_identity(&orchestrator.cfg.owner, person_id, Some(&batch.tg_user_id));
+    note_sent_reply(
+        orchestrator,
+        batch,
+        person_id,
+        role,
+        last_bot_msg_id,
+        sent_any,
+    )
+    .await
+}
+
+/// Сохранить привязку чата, кэш `msg_id` и ручную паузу после ответа собеседнику.
+pub async fn note_sent_reply(
+    orchestrator: &ChatOrchestrator,
+    batch: &MergedTgBatch,
+    person_id: &str,
+    role: ActorRole,
+    last_bot_msg_id: Option<i64>,
+    sent_any: bool,
+) -> anyhow::Result<()> {
+    if person_id.trim().is_empty() {
+        return Ok(());
+    }
+    telegram_state::upsert_telegram_chat(
+        &orchestrator.pool,
+        batch.chat_id,
+        person_id,
+        batch.channel_type.as_str(),
+        batch.tg_username.as_deref(),
+    )
+    .await?;
+
+    if let Some(msg_id) = last_bot_msg_id {
+        telegram_state::set_bot_message_id(&orchestrator.pool, batch.chat_id, msg_id).await?;
+    }
+
+    // Владелец не получает паузу после собственных исходящих сообщений.
+    if sent_any && role == ActorRole::Interlocutor {
+        let until = Utc::now().timestamp() + orchestrator.cfg.telegram.manual_pause_secs as i64;
+        telegram_state::set_interaction_mode(
+            &orchestrator.pool,
+            person_id,
+            telegram_state::InteractionMode::ManualPause,
+            Some(until),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Проверить ручную паузу для чата.
+pub async fn chat_is_paused(orchestrator: &ChatOrchestrator, chat_id: i64) -> anyhow::Result<bool> {
+    let Some(record) = telegram_state::get_telegram_chat(&orchestrator.pool, chat_id).await? else {
+        return Ok(false);
+    };
+    telegram_state::is_manually_paused(
+        &orchestrator.pool,
+        &record.person_id,
+        Utc::now().timestamp(),
+    )
+    .await
+    .map_err(Into::into)
+}
+
+/// Отложить сообщение до окончания ручной паузы.
+pub async fn defer_message(
+    orchestrator: &ChatOrchestrator,
+    payloads: &PendingPayloads,
+    msg: PendingTgMessage,
+) -> anyhow::Result<()> {
+    let chat_id = msg.chat_id;
+    payloads.lock().await.insert(chat_id, msg);
+    telegram_state::set_pending_after_pause(&orchestrator.pool, chat_id, true).await?;
+    Ok(())
+}
+
+/// Забрать отложенное сообщение и сбросить флаг ожидания.
+pub async fn take_deferred(
+    orchestrator: &ChatOrchestrator,
+    payloads: &PendingPayloads,
+    chat_id: i64,
+) -> anyhow::Result<Option<PendingTgMessage>> {
+    telegram_state::set_pending_after_pause(&orchestrator.pool, chat_id, false).await?;
+    Ok(payloads.lock().await.remove(&chat_id))
 }
 
 #[tokio::main]
@@ -108,31 +250,47 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = AppConfig::load(&cli.config)
-        .with_context(|| format!("не удалось загрузить конфиг '{}'", cli.config.display()))?;
+    let cfg = Arc::new(
+        AppConfig::load(&cli.config)
+            .with_context(|| format!("не удалось загрузить конфиг '{}'", cli.config.display()))?,
+    );
 
     if !cfg.telegram.enabled {
-        info!(
-            "persona-tg-bot: telegram.enabled = false в config.toml, каркас инициализирован и ожидает включения."
-        );
+        info!("persona-tg-bot: telegram.enabled = false, выход без подключения");
         return Ok(());
     }
 
     let pool = init_sqlite_pool(Path::new(&cfg.server.database_path))
         .await
         .context("ошибка инициализации SQLite WAL")?;
-    let orchestrator = ChatOrchestrator::new(cfg.clone(), pool)
+    let orchestrator = ChatOrchestrator::new((*cfg).clone(), pool)
         .context("ошибка инициализации ChatOrchestrator")?;
     orchestrator.memory.init_storage().await;
 
-    let _debouncer = Arc::new(TgDebouncer::new(
+    let debouncer = Arc::new(TgDebouncer::new(
         cfg.telegram.debounce_min_secs,
         cfg.telegram.debounce_max_secs,
     ));
+    let payloads: PendingPayloads = Arc::new(Mutex::new(HashMap::new()));
 
-    info!(
-        "persona-tg-bot готов к подключению MTProto (сессия: {})",
-        cfg.telegram.session_db_path
-    );
+    let bot_cfg = Arc::clone(&cfg);
+    let bot_orchestrator = orchestrator.clone();
+    let bot_debouncer = Arc::clone(&debouncer);
+    let bot_payloads = Arc::clone(&payloads);
+    let bot = tokio::spawn(async move {
+        bot_api::run_bot_api(bot_cfg, bot_orchestrator, bot_debouncer, bot_payloads).await
+    });
+
+    let tg_cfg = Arc::clone(&cfg);
+    let tg_orchestrator = orchestrator.clone();
+    let tg_debouncer = Arc::clone(&debouncer);
+    let tg_payloads = Arc::clone(&payloads);
+    let userbot = tokio::spawn(async move {
+        mtproto::run_userbot(tg_cfg, tg_orchestrator, tg_debouncer, tg_payloads).await
+    });
+
+    let (bot_result, userbot_result) = tokio::join!(bot, userbot);
+    bot_result.context("Bot API-контур завершился аварийно")??;
+    userbot_result.context("MTProto-контур завершился аварийно")??;
     Ok(())
 }

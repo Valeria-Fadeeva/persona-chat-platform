@@ -19,6 +19,7 @@ pub mod llm_client;
 pub mod memory_clients;
 pub mod orchestrator;
 pub mod output_guard;
+pub mod telegram_state;
 mod text;
 pub mod time_context;
 pub mod weibull;
