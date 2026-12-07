@@ -9,7 +9,7 @@
 use std::{fs, path::Path};
 
 use chrono_tz::Tz;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -289,6 +289,180 @@ pub struct OwnerConfig {
     pub telegram_user_id: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramProxyMode {
+    #[default]
+    AutoCascade,
+    Direct,
+    Socks5,
+    WsProxy,
+    Tor,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TelegramProxyConfig {
+    pub mode: TelegramProxyMode,
+    pub host: String,
+    pub port: u16,
+    pub endpoint: String,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub connect_timeout_ms: u64,
+    pub request_timeout_secs: u64,
+    pub max_fast_reconnect_attempts: u32,
+    pub offline_retry_interval_secs: u64,
+    pub scan_socks5_ports: Vec<u16>,
+    pub tor_ports: Vec<u16>,
+    pub allow_tor_fallback: bool,
+    pub vpn_systemd_unit: Option<String>,
+    pub apply_to_bot_api: bool,
+}
+
+impl Default for TelegramProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: TelegramProxyMode::AutoCascade,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            endpoint: "/apiws".to_string(),
+            username: None,
+            password_env: None,
+            connect_timeout_ms: 2500,
+            request_timeout_secs: 20,
+            max_fast_reconnect_attempts: 5,
+            offline_retry_interval_secs: 1800,
+            scan_socks5_ports: vec![1080, 10808, 2080, 7890],
+            tor_ports: vec![9050, 9150],
+            allow_tor_fallback: true,
+            vpn_systemd_unit: None,
+            apply_to_bot_api: true,
+        }
+    }
+}
+
+fn percent_encode_userinfo(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+impl TelegramProxyConfig {
+    /// Прочитать пароль SOCKS5 из переменной окружения, не логируя его значение.
+    pub fn resolve_password(&self) -> Option<String> {
+        let env_name = self.password_env.as_deref()?.trim();
+        if env_name.is_empty() {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Собрать `socks5://host:port` из раздельных полей конфигурации.
+    pub fn socks5_uri(&self) -> CoreResult<String> {
+        let mut uri = String::from("socks5://");
+        if let Some(username) = self
+            .username
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            uri.push_str(&percent_encode_userinfo(username.trim()));
+            if let Some(password) = self.resolve_password() {
+                uri.push(':');
+                uri.push_str(&percent_encode_userinfo(&password));
+            }
+            uri.push('@');
+        }
+        uri.push_str(&self.host);
+        uri.push(':');
+        uri.push_str(&self.port.to_string());
+        Ok(uri)
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        let host = self.host.trim();
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '@' | ':' | '?' | '#'))
+        {
+            return Err(CoreError::Config(
+                "telegram.proxy.host должен быть hostname или IPv4 без схемы и порта".into(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(CoreError::Config(
+                "telegram.proxy.port должен быть > 0".into(),
+            ));
+        }
+        if !self.endpoint.starts_with('/') || self.endpoint.contains('?') {
+            return Err(CoreError::Config(
+                "telegram.proxy.endpoint должен начинаться с '/' и не содержать '?'".into(),
+            ));
+        }
+        if self.connect_timeout_ms == 0 {
+            return Err(CoreError::Config(
+                "telegram.proxy.connect_timeout_ms должен быть > 0".into(),
+            ));
+        }
+        if self.request_timeout_secs == 0 {
+            return Err(CoreError::Config(
+                "telegram.proxy.request_timeout_secs должен быть > 0".into(),
+            ));
+        }
+        if self.max_fast_reconnect_attempts == 0 {
+            return Err(CoreError::Config(
+                "telegram.proxy.max_fast_reconnect_attempts должен быть > 0".into(),
+            ));
+        }
+        if self.offline_retry_interval_secs < 60 {
+            return Err(CoreError::Config(
+                "telegram.proxy.offline_retry_interval_secs должен быть >= 60".into(),
+            ));
+        }
+        if self.scan_socks5_ports.contains(&0) || self.tor_ports.contains(&0) {
+            return Err(CoreError::Config(
+                "telegram.proxy: порты в scan_socks5_ports и tor_ports должны быть > 0".into(),
+            ));
+        }
+        if self
+            .vpn_systemd_unit
+            .as_deref()
+            .is_some_and(|unit| unit.trim().is_empty())
+        {
+            return Err(CoreError::Config(
+                "telegram.proxy.vpn_systemd_unit не может быть пустым".into(),
+            ));
+        }
+        let has_password_env = self
+            .password_env
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+        let has_username = self
+            .username
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+        if has_password_env && !has_username {
+            return Err(CoreError::Config(
+                "telegram.proxy.password_env требует непустой username".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
@@ -308,6 +482,8 @@ pub struct TelegramConfig {
     pub phone_env: Option<String>,
     #[serde(default = "default_manual_pause_secs")]
     pub manual_pause_secs: u64,
+    #[serde(default)]
+    pub proxy: TelegramProxyConfig,
 }
 
 fn default_manual_pause_secs() -> u64 {
@@ -381,6 +557,7 @@ impl AppConfig {
                 "auto_link_threshold должен быть >= 0.90 для защиты от захвата профиля".into(),
             ));
         }
+        self.telegram.proxy.validate()?;
         if self.telegram.manual_pause_secs == 0 {
             return Err(CoreError::Config(
                 "telegram.manual_pause_secs должен быть > 0".into(),
@@ -485,5 +662,64 @@ mod tests {
         cfg.validate().expect("defaults must validate");
         assert!(cfg.owner.canonical_person_id.is_empty());
         assert_eq!(cfg.telegram.manual_pause_secs, 300);
+    }
+
+    #[test]
+    fn telegram_proxy_defaults_and_example() {
+        let raw = std::fs::read_to_string(example_path()).expect("read example config");
+        let cfg: AppConfig = toml::from_str(&raw).expect("parse example config");
+        cfg.validate().expect("example config must validate");
+        let proxy = &cfg.telegram.proxy;
+        assert_eq!(proxy.mode, TelegramProxyMode::AutoCascade);
+        assert_eq!(proxy.host, "127.0.0.1");
+        assert_eq!(proxy.port, 1080);
+        assert_eq!(proxy.endpoint, "/apiws");
+        assert_eq!(proxy.connect_timeout_ms, 2500);
+        assert_eq!(proxy.request_timeout_secs, 20);
+        assert_eq!(proxy.max_fast_reconnect_attempts, 5);
+        assert_eq!(proxy.offline_retry_interval_secs, 1800);
+        assert_eq!(proxy.scan_socks5_ports, vec![1080, 10808, 2080, 7890]);
+        assert_eq!(proxy.tor_ports, vec![9050, 9150]);
+        assert!(proxy.allow_tor_fallback);
+        assert!(proxy.apply_to_bot_api);
+        assert_eq!(
+            proxy.socks5_uri().expect("socks5 uri"),
+            "socks5://127.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn telegram_proxy_uri_includes_credentials_from_env() {
+        let proxy = TelegramProxyConfig {
+            username: Some("user name".to_string()),
+            password_env: Some("PCP_TEST_PROXY_PASSWORD".to_string()),
+            ..Default::default()
+        };
+        // SAFETY: тест не запускает другие потоки, читающие эту переменную.
+        unsafe { std::env::set_var("PCP_TEST_PROXY_PASSWORD", "p@ss:word") };
+        let uri = proxy.socks5_uri().expect("socks5 uri with credentials");
+        unsafe { std::env::remove_var("PCP_TEST_PROXY_PASSWORD") };
+        assert_eq!(uri, "socks5://user%20name:p%40ss%3Aword@127.0.0.1:1080");
+        assert_eq!(proxy.resolve_password().as_deref(), None);
+    }
+
+    #[test]
+    fn telegram_proxy_validation_rejects_bad_values() {
+        let raw = std::fs::read_to_string(example_path()).expect("read example config");
+        let mut cfg: AppConfig = toml::from_str(&raw).expect("parse example config");
+        cfg.telegram.proxy.host = "http://127.0.0.1".into();
+        assert!(cfg.validate().is_err());
+        cfg.telegram.proxy.host = "127.0.0.1".into();
+        cfg.telegram.proxy.port = 0;
+        assert!(cfg.validate().is_err());
+        cfg.telegram.proxy.port = 1080;
+        cfg.telegram.proxy.endpoint = "apiws".into();
+        assert!(cfg.validate().is_err());
+        cfg.telegram.proxy.endpoint = "/apiws".into();
+        cfg.telegram.proxy.max_fast_reconnect_attempts = 0;
+        assert!(cfg.validate().is_err());
+        cfg.telegram.proxy.max_fast_reconnect_attempts = 5;
+        cfg.telegram.proxy.offline_retry_interval_secs = 30;
+        assert!(cfg.validate().is_err());
     }
 }

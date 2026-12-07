@@ -129,3 +129,20 @@ api_id_env = "TELEGRAM_API_ID"
 api_hash_env = "TELEGRAM_API_HASH"
 phone_env = "TELEGRAM_PHONE"
 manual_pause_secs = 300
+
+[telegram.proxy]
+mode = "auto_cascade"
+host = "127.0.0.1"
+port = 1080
+endpoint = "/apiws"
+# username = ""
+# password_env = "TELEGRAM_PROXY_PASSWORD"
+connect_timeout_ms = 2500
+request_timeout_secs = 20
+max_fast_reconnect_attempts = 5
+offline_retry_interval_secs = 1800
+scan_socks5_ports = [1080, 10808, 2080, 7890]
+tor_ports = [9050, 9150]
+allow_tor_fallback = true
+# vpn_systemd_unit = "amnezia-socks.service"
+apply_to_bot_api = true

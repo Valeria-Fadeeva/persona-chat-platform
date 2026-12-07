@@ -7,10 +7,12 @@
 //! поверх единого `ChatOrchestrator` из `persona-core`.
 
 mod bot_api;
+mod connector;
 mod debouncer;
 mod humanizer;
 mod mtproto;
 mod scheduler;
+mod ws_bridge;
 
 use std::{
     collections::HashMap,
@@ -20,11 +22,11 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use persona_core::{
     config::AppConfig,
-    db::{ChannelKind, init_sqlite_pool},
+    db::{ChannelKind, NewMessage, init_sqlite_pool},
     orchestrator::{ActorRole, ChatOrchestrator, IncomingTurn, OutgoingBubble},
     telegram_state,
 };
@@ -248,6 +250,114 @@ pub async fn take_deferred(
     Ok(payloads.lock().await.remove(&chat_id))
 }
 
+/// Новое сообщение, пришедшее в чат, пока отложенный ответ ждал окончания паузы.
+#[derive(Debug, Clone)]
+pub struct CatchupMessage {
+    pub external_msg_id: i64,
+    pub reply_to_external_id: Option<i64>,
+    pub text: String,
+    pub from_owner: bool,
+    pub tg_user_id: String,
+    pub tg_username: Option<String>,
+    pub display_name: Option<String>,
+    pub received_at: DateTime<Utc>,
+}
+
+/// Результат сверки истории перед повторной генерацией отложенного ответа.
+#[derive(Debug, Clone)]
+pub struct CatchupOutcome {
+    pub new_texts: Vec<String>,
+    pub owner_took_over: bool,
+    pub reply_to_external_id: Option<i64>,
+    pub last_external_msg_id: Option<i64>,
+}
+
+/// Записать пришедшую во время паузы историю в SQLite и решить, нужен ли ещё ответ.
+///
+/// Ручная реплика владелицы ставит `ManualPause` через `record_owner_override`,
+/// поэтому отложенный ответ модели больше не отправляется. Остальные реплики
+/// попадают в общий контекст и получают явный `reply_to_message_id`.
+pub async fn catchup_and_reconcile(
+    orchestrator: &ChatOrchestrator,
+    pending: &PendingTgMessage,
+    fresh: Vec<CatchupMessage>,
+) -> anyhow::Result<CatchupOutcome> {
+    let owner_external_id = if orchestrator.cfg.owner.telegram_user_id != 0 {
+        orchestrator.cfg.owner.telegram_user_id.to_string()
+    } else {
+        orchestrator.cfg.owner.canonical_person_id.clone()
+    };
+    let mut outcome = CatchupOutcome {
+        new_texts: Vec::new(),
+        owner_took_over: false,
+        reply_to_external_id: None,
+        last_external_msg_id: None,
+    };
+    let mut seen = Vec::new();
+    let mut fresh: Vec<_> = fresh
+        .into_iter()
+        .filter(|msg| msg.external_msg_id > pending.external_msg_id && !msg.text.trim().is_empty())
+        .collect();
+    fresh.sort_by_key(|msg| msg.external_msg_id);
+
+    for msg in fresh {
+        if seen.contains(&msg.external_msg_id) {
+            continue;
+        }
+        seen.push(msg.external_msg_id);
+        let text = msg.text.trim();
+
+        if msg.from_owner {
+            let saved = orchestrator
+                .record_owner_override(&owner_external_id, pending.chat_id, text, msg.received_at)
+                .await?;
+            outcome.owner_took_over |= saved.is_some();
+        } else {
+            let exists: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM messages WHERE channel = 'telegram' \
+                 AND external_msg_id = ?1 AND role = 'user' LIMIT 1",
+            )
+            .bind(msg.external_msg_id)
+            .fetch_optional(&orchestrator.pool)
+            .await?;
+            if exists.is_none() {
+                let (user, person, _) = persona_core::db::get_or_create_user(
+                    &orchestrator.pool,
+                    ChannelKind::Telegram,
+                    &msg.tg_user_id,
+                    msg.tg_username.as_deref(),
+                    msg.display_name.as_deref(),
+                )
+                .await?;
+                persona_core::db::insert_message(
+                    &orchestrator.pool,
+                    &NewMessage {
+                        person_id: &person.id,
+                        user_id: &user.id,
+                        session_id: None,
+                        channel: ChannelKind::Telegram,
+                        external_msg_id: Some(msg.external_msg_id),
+                        reply_to_message_id: msg.reply_to_external_id,
+                        role: "user",
+                        content: text,
+                        raw_llm_output: None,
+                        reasoning_trace: None,
+                        reasoning_mode: None,
+                        latency_ms: None,
+                        tokens_out: None,
+                        owner_override: false,
+                    },
+                )
+                .await?;
+            }
+        }
+
+        outcome.new_texts.push(text.to_string());
+        outcome.reply_to_external_id = Some(msg.external_msg_id);
+        outcome.last_external_msg_id = Some(msg.external_msg_id);
+    }
+    Ok(outcome)
+}
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
