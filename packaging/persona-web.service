@@ -16,7 +16,7 @@ ExecStart=/usr/bin/persona-web --config /etc/persona-chat-platform/config.toml s
 Restart=always
 RestartSec=3s
 
-Environment="RUST_LOG=info,persona_core=debug,persona_security=info"
+Environment="RUST_LOG=info,persona_web=debug,persona_core=info,persona_security=info"
 EnvironmentFile=-/etc/persona-chat-platform/secrets.env
 
 # Изоляция процесса и защита периметра (Systemd Sandboxing)

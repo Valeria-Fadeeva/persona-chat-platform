@@ -59,6 +59,7 @@ pub async fn run_userbot(
     debouncer: Arc<TgDebouncer>,
     payloads: PendingPayloads,
     proactive_lock: ProactiveLock,
+    session: Arc<SqliteSession>,
 ) -> anyhow::Result<()> {
     let api_id =
         TelegramConfig::resolve_secret(cfg.telegram.api_id_env.as_deref(), "TELEGRAM_API_ID")?
@@ -68,12 +69,6 @@ pub async fn run_userbot(
         TelegramConfig::resolve_secret(cfg.telegram.api_hash_env.as_deref(), "TELEGRAM_API_HASH")?;
     let phone =
         TelegramConfig::resolve_secret(cfg.telegram.phone_env.as_deref(), "TELEGRAM_PHONE")?;
-
-    let session = Arc::new(
-        SqliteSession::open(&cfg.telegram.session_db_path)
-            .await
-            .context("ошибка открытия grammers-сессии")?,
-    );
 
     connector::reconnect_loop(&cfg.telegram.proxy, "MTProto", |transport| {
         let cfg = Arc::clone(&cfg);
@@ -130,22 +125,14 @@ async fn run_userbot_once(
         .await
         .context("is_authorized по таймауту")??
     {
-        if let Ok(token) = TelegramConfig::resolve_secret(
-            cfg.telegram.bot_token_env.as_deref(),
-            "TELEGRAM_BOT_TOKEN",
-        ) {
-            client.bot_sign_in(&token, &api_hash).await?;
-            info!("persona-tg: MTProto-сессия авторизована как бот");
-        } else {
-            let login_token = client.request_login_code(&phone, &api_hash).await?;
-            info!("persona-tg: введите код подтверждения Telegram для {phone}");
-            let mut code = String::new();
-            std::io::stdin()
-                .read_line(&mut code)
-                .context("ошибка чтения кода подтверждения")?;
-            client.sign_in(&login_token, code.trim()).await?;
-            info!("persona-tg: MTProto-сессия авторизована как пользователь");
-        }
+        let login_token = client.request_login_code(&phone, &api_hash).await?;
+        info!("persona-tg: введите код подтверждения Telegram для {phone}");
+        let mut code = String::new();
+        std::io::stdin()
+            .read_line(&mut code)
+            .context("ошибка чтения кода подтверждения")?;
+        client.sign_in(&login_token, code.trim()).await?;
+        info!("persona-tg: MTProto-сессия авторизована как пользователь");
     }
 
     let mut updates = tokio::time::timeout(

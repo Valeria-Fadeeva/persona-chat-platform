@@ -118,6 +118,8 @@ telegram_user_id = 0
 
 [telegram]
 enabled = false
+userbot_enabled = false
+bot_api_enabled = false
 session_db_path = "/var/lib/persona-chat-platform/data/telegram_session.sqlite"
 debounce_min_secs = 5
 debounce_max_secs = 8

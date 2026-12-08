@@ -3,7 +3,7 @@
 QDRANT_HOST="127.0.0.1"
 QDRANT_PORT="6333"
 QDRANT_COUNT_ENDPOINT="/collections/social_chat_episodes/points/count"
-TARGET_ID="01a23665-2dab-77de-9452-469b91178caf"
+TARGET_ID="01a25315-2394-7295-a3a4-39d61474b911"
 
 curl -s -X POST "http://${QDRANT_HOST}:${QDRANT_PORT}${QDRANT_COUNT_ENDPOINT}" \
   -H "Content-Type: application/json" \

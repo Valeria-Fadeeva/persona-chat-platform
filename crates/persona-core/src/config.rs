@@ -463,10 +463,18 @@ impl TelegramProxyConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub userbot_enabled: bool,
+    #[serde(default)]
+    pub bot_api_enabled: bool,
     pub session_db_path: String,
     pub debounce_min_secs: u64,
     pub debounce_max_secs: u64,
@@ -562,6 +570,19 @@ impl AppConfig {
             return Err(CoreError::Config(
                 "telegram.manual_pause_secs должен быть > 0".into(),
             ));
+        }
+        if self.telegram.enabled {
+            if !self.telegram.userbot_enabled && !self.telegram.bot_api_enabled {
+                return Err(CoreError::Config(
+                    "telegram.enabled = true, но отключены оба контура (userbot_enabled = false и bot_api_enabled = false)".into(),
+                ));
+            }
+            if self.telegram.userbot_enabled && self.telegram.session_db_path.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "telegram.session_db_path не может быть пустым при userbot_enabled = true"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }

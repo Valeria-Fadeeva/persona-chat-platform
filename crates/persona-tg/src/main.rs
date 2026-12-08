@@ -377,6 +377,26 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // ВАЖНО: открываем SqliteSession (libsql) СТРОГО ДО init_sqlite_pool (sqlx),
+    // чтобы избежать конфликта глобальной конфигурации sqlite3_config (flags = 21).
+    let preopened_session = if cfg.telegram.userbot_enabled {
+        let session_path = Path::new(&cfg.telegram.session_db_path);
+        if let Some(parent) = session_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("не удалось создать '{}'", parent.display()))?;
+        }
+        Some(Arc::new(
+            grammers_session::storages::SqliteSession::open(session_path)
+                .await
+                .context("ошибка открытия grammers-сессии")?,
+        ))
+    } else {
+        None
+    };
+
     let pool = init_sqlite_pool(Path::new(&cfg.server.database_path))
         .await
         .context("ошибка инициализации SQLite WAL")?;
@@ -391,40 +411,58 @@ async fn main() -> anyhow::Result<()> {
     let payloads: PendingPayloads = Arc::new(Mutex::new(HashMap::new()));
     let proactive_lock: ProactiveLock = Arc::new(Mutex::new(()));
 
-    let bot_cfg = Arc::clone(&cfg);
-    let bot_orchestrator = orchestrator.clone();
-    let bot_debouncer = Arc::clone(&debouncer);
-    let bot_payloads = Arc::clone(&payloads);
-    let bot_proactive = Arc::clone(&proactive_lock);
-    let bot = tokio::spawn(async move {
-        bot_api::run_bot_api(
-            bot_cfg,
-            bot_orchestrator,
-            bot_debouncer,
-            bot_payloads,
-            bot_proactive,
-        )
-        .await
-    });
+    let bot_handle = if cfg.telegram.bot_api_enabled {
+        let bot_cfg = Arc::clone(&cfg);
+        let bot_orchestrator = orchestrator.clone();
+        let bot_debouncer = Arc::clone(&debouncer);
+        let bot_payloads = Arc::clone(&payloads);
+        let bot_proactive = Arc::clone(&proactive_lock);
+        Some(tokio::spawn(async move {
+            bot_api::run_bot_api(
+                bot_cfg,
+                bot_orchestrator,
+                bot_debouncer,
+                bot_payloads,
+                bot_proactive,
+            )
+            .await
+        }))
+    } else {
+        info!("persona-tg-bot: Bot API-контур отключён (bot_api_enabled = false)");
+        None
+    };
 
-    let tg_cfg = Arc::clone(&cfg);
-    let tg_orchestrator = orchestrator.clone();
-    let tg_debouncer = Arc::clone(&debouncer);
-    let tg_payloads = Arc::clone(&payloads);
-    let tg_proactive = Arc::clone(&proactive_lock);
-    let userbot = tokio::spawn(async move {
-        mtproto::run_userbot(
-            tg_cfg,
-            tg_orchestrator,
-            tg_debouncer,
-            tg_payloads,
-            tg_proactive,
-        )
-        .await
-    });
+    let userbot_handle = if let Some(session) = preopened_session {
+        let tg_cfg = Arc::clone(&cfg);
+        let tg_orchestrator = orchestrator.clone();
+        let tg_debouncer = Arc::clone(&debouncer);
+        let tg_payloads = Arc::clone(&payloads);
+        let tg_proactive = Arc::clone(&proactive_lock);
+        Some(tokio::spawn(async move {
+            mtproto::run_userbot(
+                tg_cfg,
+                tg_orchestrator,
+                tg_debouncer,
+                tg_payloads,
+                tg_proactive,
+                session,
+            )
+            .await
+        }))
+    } else {
+        info!("persona-tg-bot: MTProto Userbot-контур отключён (userbot_enabled = false)");
+        None
+    };
 
-    let (bot_result, userbot_result) = tokio::join!(bot, userbot);
-    bot_result.context("Bot API-контур завершился аварийно")??;
-    userbot_result.context("MTProto-контур завершился аварийно")??;
+    if let Some(handle) = bot_handle {
+        handle
+            .await
+            .context("Bot API-контур завершился аварийно")??;
+    }
+    if let Some(handle) = userbot_handle {
+        handle
+            .await
+            .context("MTProto-контур завершился аварийно")??;
+    }
     Ok(())
 }

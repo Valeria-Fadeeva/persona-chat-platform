@@ -19,8 +19,10 @@ backup=(
 source=(
     "persona-chat-platform.sysusers"
     "persona-chat-platform.tmpfiles"
+    "persona-web.service"
+    "persona-tg-bot.service"
 )
-sha256sums=('SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
     cd "$startdir/.."
@@ -47,13 +49,15 @@ package() {
     # 1. Бинарники, конфигурация и системный промпт
     install -Dm755 "target/release/persona-web" "${pkgdir}/usr/bin/persona-web"
     install -Dm755 "target/release/persona-tg" "${pkgdir}/usr/bin/persona-tg-bot"
-    install -Dm644 "config.example.toml" "${pkgdir}/etc/${pkgname}/config.toml"
-    install -Dm644 "prompts/persona_system.md" \
+    install -Dm640 "config.example.toml" "${pkgdir}/etc/${pkgname}/config.toml"
+    install -Dm640 "prompts/persona_system.md" \
         "${pkgdir}/etc/${pkgname}/prompts/persona_system.md"
 
     # 2. Systemd юнит
-    install -Dm644 "systemd/persona-web.service" \
+    install -Dm644 "${srcdir}/persona-web.service" \
         "${pkgdir}/usr/lib/systemd/system/persona-web.service"
+    install -Dm644 "${srcdir}/persona-tg-bot.service" \
+        "${pkgdir}/usr/lib/systemd/system/persona-tg-bot.service"
 
     # 3. Системный пользователь (sysusers.d) и рабочая директория Btrfs +C (tmpfiles.d)
     install -Dm644 "${srcdir}/persona-chat-platform.sysusers" \

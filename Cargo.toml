@@ -12,3 +12,6 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 authors = ["Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>"]
+
+[patch.crates-io]
+proc-macro-error2 = { path = "third_party/proc-macro-error2-2.0.1" }

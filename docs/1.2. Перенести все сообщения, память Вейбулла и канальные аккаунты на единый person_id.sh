@@ -1,7 +1,7 @@
 #!/bin/bash
 
 DB_PATH="/var/lib/persona-chat-platform/data/persona.db"
-TARGET_ID="01a23665-2dab-77de-9452-469b91178caf"
+TARGET_ID="01a25315-2394-7295-a3a4-39d61474b911"
 
 sudo sqlite3 "${DB_PATH}" <<EOF
 BEGIN TRANSACTION;
