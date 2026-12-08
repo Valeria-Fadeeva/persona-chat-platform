@@ -15,7 +15,11 @@ use std::{
 use anyhow::Context;
 use chrono::Utc;
 use grammers_client::{
-    Client, message::InputMessage, peer::Peer, tl::types::SendMessageTypingAction, update::Update,
+    Client,
+    message::InputMessage,
+    peer::Peer,
+    tl::{functions::account::UpdateStatus, types::SendMessageTypingAction},
+    update::Update,
 };
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
 use grammers_session::{
@@ -148,6 +152,16 @@ async fn run_userbot_once(
         info!("persona-tg: MTProto-сессия авторизована как пользователь");
     }
 
+    let me = tokio::time::timeout(request_timeout, client.get_me())
+        .await
+        .context("get_me по таймауту")?
+        .context("не удалось получить профиль текущего MTProto-аккаунта")?;
+    info!(
+        "persona-tg: активен MTProto-аккаунт id={} (username={:?})",
+        me.raw.id(),
+        me.username()
+    );
+
     let mut updates = tokio::time::timeout(
         request_timeout,
         client.stream_updates(pool.updates, UpdatesConfiguration { catch_up: true }),
@@ -155,6 +169,7 @@ async fn run_userbot_once(
     .await
     .context("stream_updates по таймауту")?
     .map_err(|err| anyhow::anyhow!("stream_updates: {err}"))?;
+
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
     let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
     let peer_refs: PeerRefs = Arc::new(Mutex::new(HashMap::new()));
@@ -225,6 +240,12 @@ async fn run_userbot_once(
                     }
                 }
             }
+
+            () = tokio::time::sleep(Duration::from_secs(15)) => {
+                let _ = updates.sync_update_state().await;
+                let _ = tokio::time::timeout(request_timeout, client.get_me()).await;
+            }
+
             update = updates.next() => {
                 let update = update.context("поток обновлений MTProto")?;
                 let cfg = Arc::clone(&cfg);
@@ -373,6 +394,11 @@ async fn handle_update(
         return Ok(());
     }
 
+    info!(
+        "persona-tg: входящее сообщение (MTProto) от {} (chat_id={})",
+        msg.tg_user_id, chat_id
+    );
+
     let Some(batch) = debouncer.push_and_wait(msg).await else {
         return Ok(());
     };
@@ -398,6 +424,10 @@ async fn deliver(
     request_timeout: Duration,
     batch: MergedTgBatch,
 ) -> anyhow::Result<()> {
+    // 1. Включаем статус "в сети" и ставим две галочки "прочитано"
+    let _ = client.invoke(&UpdateStatus { offline: false }).await;
+    let _ = client.mark_as_read(peer_ref).await;
+
     let (person_id, bubbles) = generate_telegram_reply(orchestrator, batch.clone()).await?;
     if bubbles.is_empty() {
         note_sent_reply(
@@ -409,14 +439,20 @@ async fn deliver(
             false,
         )
         .await?;
+        let client_off = client.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(10)).await;
+            let _ = client_off.invoke(&UpdateStatus { offline: true }).await;
+        });
         return Ok(());
     }
     let mut reply_to = batch.reply_to_external_id;
-    deliver_reply(orchestrator, &batch, &person_id, bubbles, |bubble| {
+    let res = deliver_reply(orchestrator, &batch, &person_id, bubbles, |bubble| {
         let client = client.clone();
         let sent_msg_ids = Arc::clone(&sent_msg_ids);
         let reply_to = reply_to.take();
         async move {
+            let _ = client.invoke(&UpdateStatus { offline: false }).await;
             let _ = client
                 .action(peer_ref)
                 .oneshot(SendMessageTypingAction {})
@@ -433,7 +469,15 @@ async fn deliver(
             .await
         }
     })
-    .await
+    .await;
+
+    // 2. Через 12 секунд после отправки ответа уходим из "в сети"
+    let client_off = client.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(12)).await;
+        let _ = client_off.invoke(&UpdateStatus { offline: true }).await;
+    });
+    res
 }
 
 async fn send_text(

@@ -2,5 +2,6 @@ d /var/lib/persona-chat-platform 0750 persona persona -
 d /var/lib/persona-chat-platform/data 0750 persona persona -
 h /var/lib/persona-chat-platform/data - - - - +C
 d /var/log/persona-chat-platform 0750 persona persona -
-d /etc/persona-chat-platform 0750 root persona -
-d /etc/persona-chat-platform/prompts 0750 root persona -
+z /etc/persona-chat-platform 0750 root persona -
+Z /etc/persona-chat-platform/prompts 0750 root persona -
+z /etc/persona-chat-platform/config.toml 0640 root persona -

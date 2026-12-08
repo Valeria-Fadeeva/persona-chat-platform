@@ -339,6 +339,23 @@
     }
   });
 
+  async function syncNewMessages() {
+    if (document.visibilityState !== "visible" || pendingBubbles.length > 0) return;
+    if (!$("chat-view").classList.contains("active")) return;
+    try {
+      const res = await fetch("/api/v1/history");
+      if (!res.ok) return;
+      const hist = await res.json();
+      for (const m of hist.messages || []) {
+        if (m.id && !msgCache.has(m.id)) {
+          appendBubble(m, false);
+        }
+      }
+    } catch {}
+  }
+
+  setInterval(syncNewMessages, 4000);
+
   (async () => {
     try {
       const probe = await fetch("/api/v1/history");

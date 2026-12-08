@@ -95,6 +95,15 @@ pub struct TelegramConfig {
 - При первичной авторизации в `run_userbot_once` после ввода одноразового кода (`client.sign_in(&login_token, code.trim())`):
   - если возвращается `Err(grammers_client::SignInError::PasswordRequired(password_token))`, извлекается секрет из `cfg.telegram.password_2fa_env` (`TelegramConfig::resolve_secret(..., "TELEGRAM_2FA_PASSWORD")`) и выполняется подтверждение через `client.check_password(password_token, password.as_bytes()).await`.
 
+### 2.4. Периодическая синхронизация состояния обновлений (`pts`) и статус присутствия (`crates/persona-tg/src/mtproto.rs`)
+- В основном цикле `tokio::select!` внутри `run_userbot_once` добавлен таймер (`15` секунд), который вызывает `updates.sync_update_state().await` и пингует профиль `client.get_me().await`, чтобы:
+  - актуальный указатель `pts` регулярно сохранялся в `SqliteSession` и предотвращал повторное проигрывание старых сообщений при перезапуске сервиса;
+  - сессия MTProto не переводилась сервером Telegram в спящий режим при наличии параллельного клиента.
+- При старте доставки ответа (`deliver`) выполняется вызов `UpdateStatus { offline: false }` («в сети») и `client.mark_as_read(peer_ref)` (отметка сообщения прочитанным до начала генерации LLM), а через `12` секунд после отправки последнего пузыря статус переводится обратно в `UpdateStatus { offline: true }`.
+
+### 2.5. Кросс-канальная синхронизация истории в веб-интерфейсе (`crates/persona-web/assets/app.js`)
+- В `app.js` добавлена фоновая проверка свежих сообщений (`syncNewMessages`, интервал `4000` мс при активной вкладке и отсутствии неподтверждённых пузырей), подгружающая новые реплики из `/api/v1/history` по `id` без перезагрузки страницы.
+
 ---
 
 ## Часть 3. Тесты и проверка
