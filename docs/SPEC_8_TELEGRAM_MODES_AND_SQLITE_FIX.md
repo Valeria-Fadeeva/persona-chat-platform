@@ -60,6 +60,15 @@ pub struct TelegramConfig {
 ### 1.3. Эталонный блок в `config.example.toml`
 Добавить `userbot_enabled = true` и `bot_api_enabled = false` сразу после `enabled = false` в секции `[telegram]`.
 
+### 1.4. Поддержка облачного пароля 2FA (`password_2fa_env`)
+- В `TelegramConfig` (`crates/persona-core/src/config.rs`) добавлено опциональное поле:
+  ```rust
+  #[serde(default)]
+  pub password_2fa_env: Option<String>,
+  ```
+- В `config.example.toml` в секцию `[telegram]` добавлена строка `password_2fa_env = "TELEGRAM_2FA_PASSWORD"`.
+- Сам облачный пароль 2FA хранится исключительно в переменной окружения `TELEGRAM_2FA_PASSWORD` (`secrets.env`) и не записывается в `config.toml` или логи.
+
 ---
 
 ## Часть 2. Устранение паники SQLite (`libsql-0.10.0` + `sqlx`) и запуск активных контуров в `crates/persona-tg`
@@ -81,6 +90,10 @@ pub struct TelegramConfig {
    - Запускать `bot_api::run_bot_api(...)` только если `cfg.telegram.bot_api_enabled == true`.
    - Запускать `mtproto::run_userbot(...)` только если `cfg.telegram.userbot_enabled == true`.
    - Ожидать завершения только тех задач (`JoinHandle`), которые были запущены.
+
+### 2.3. Обработка двухэтапной аутентификации (2FA) при входе в Userbot (`crates/persona-tg/src/mtproto.rs`)
+- При первичной авторизации в `run_userbot_once` после ввода одноразового кода (`client.sign_in(&login_token, code.trim())`):
+  - если возвращается `Err(grammers_client::SignInError::PasswordRequired(password_token))`, извлекается секрет из `cfg.telegram.password_2fa_env` (`TelegramConfig::resolve_secret(..., "TELEGRAM_2FA_PASSWORD")`) и выполняется подтверждение через `client.check_password(password_token, password.as_bytes()).await`.
 
 ---
 

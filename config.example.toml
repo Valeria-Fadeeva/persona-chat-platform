@@ -130,6 +130,7 @@ bot_token_env = "TELEGRAM_BOT_TOKEN"
 api_id_env = "TELEGRAM_API_ID"
 api_hash_env = "TELEGRAM_API_HASH"
 phone_env = "TELEGRAM_PHONE"
+password_2fa_env = "TELEGRAM_2FA_PASSWORD"
 manual_pause_secs = 300
 
 [telegram.proxy]

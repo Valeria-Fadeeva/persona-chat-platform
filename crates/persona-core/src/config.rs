@@ -488,6 +488,8 @@ pub struct TelegramConfig {
     pub api_hash_env: Option<String>,
     #[serde(default)]
     pub phone_env: Option<String>,
+    #[serde(default)]
+    pub password_2fa_env: Option<String>,
     #[serde(default = "default_manual_pause_secs")]
     pub manual_pause_secs: u64,
     #[serde(default)]

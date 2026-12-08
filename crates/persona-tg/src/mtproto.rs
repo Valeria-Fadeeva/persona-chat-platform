@@ -131,7 +131,20 @@ async fn run_userbot_once(
         std::io::stdin()
             .read_line(&mut code)
             .context("ошибка чтения кода подтверждения")?;
-        client.sign_in(&login_token, code.trim()).await?;
+        match client.sign_in(&login_token, code.trim()).await {
+            Ok(_) => {}
+            Err(grammers_client::SignInError::PasswordRequired(password_token)) => {
+                let password = TelegramConfig::resolve_secret(
+                    cfg.telegram.password_2fa_env.as_deref(),
+                    "TELEGRAM_2FA_PASSWORD",
+                )?;
+                client
+                    .check_password(password_token, password.as_bytes())
+                    .await
+                    .context("ошибка проверки облачного пароля 2FA")?;
+            }
+            Err(err) => return Err(err).context("ошибка входа по коду Telegram"),
+        }
         info!("persona-tg: MTProto-сессия авторизована как пользователь");
     }
 
