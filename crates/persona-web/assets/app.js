@@ -31,8 +31,8 @@
       let [a, b, c, d, e, f, g, h] = H;
       for (let t = 0; t < 64; t++) {
         w[t] = t < 16 ? (words[i + t] | 0) :
-          (((rr(17, w[t - 2]) ^ rr(19, w[t - 2]) ^ (w[t - 2] >>> 10)) + w[t - 7] +
-            (rr(7, w[t - 15]) ^ rr(18, w[t - 15]) ^ (w[t - 15] >>> 3)) + w[t - 16]) | 0);
+        (((rr(17, w[t - 2]) ^ rr(19, w[t - 2]) ^ (w[t - 2] >>> 10)) + w[t - 7] +
+        (rr(7, w[t - 15]) ^ rr(18, w[t - 15]) ^ (w[t - 15] >>> 3)) + w[t - 16]) | 0);
         const t1 = (h + (rr(6, e) ^ rr(11, e) ^ rr(25, e)) + ((e & f) ^ (~e & g)) + K[t] + w[t]) | 0;
         const t2 = ((rr(2, a) ^ rr(13, a) ^ rr(22, a)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
         [h, g, f, e, d, c, b, a] = [g, f, e, (d + t1) | 0, c, b, a, (t1 + t2) | 0];
@@ -59,8 +59,8 @@
     for (let nonce = 0; ; nonce++) {
       const msg = `${challenge}:${nonce}`;
       const bytes = useSubtle
-        ? new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(msg)))
-        : sha256Fallback(msg);
+      ? new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(msg)))
+      : sha256Fallback(msg);
       let ok = true;
       for (let i = 0; i < fullBytes; i++) {
         if (bytes[i] !== 0) { ok = false; break; }
@@ -102,6 +102,7 @@
     }
 
     const body = document.createElement("div");
+    body.className = "bubble-text";
     body.textContent = msg.content;
     div.appendChild(body);
 
@@ -207,7 +208,11 @@
   function sendCurrentMessage() {
     const input = $("msg-input");
     const text = input.value.trim();
-    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!text) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectWs();
+      return;
+    }
 
     const replyId = replyTo ? replyTo.id : null;
     const pending = appendBubble(
@@ -255,7 +260,6 @@
   document.querySelectorAll(".sticker-item").forEach((b) => {
     b.addEventListener("click", () => insertEmojiAtCursor(b.dataset.sticker));
   });
-
   document.querySelector(".tg-peer").addEventListener("click", () => $("profile-modal").classList.remove("hidden"));
   $("close-profile-btn").addEventListener("click", () => $("profile-modal").classList.add("hidden"));
   $("profile-to-tg-btn").addEventListener("click", () => {
@@ -265,105 +269,110 @@
   $("profile-modal").addEventListener("click", (e) => {
     if (e.target === $("profile-modal")) $("profile-modal").classList.add("hidden");
   });
-
   $("tg-link-btn").addEventListener("click", async () => {
     const res = await fetch("/api/v1/tg-link", {
       method: "POST",
       headers: { "X-CSRF-Token": csrfToken },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      $("tg-code-box").textContent = data.link_code;
-      $("open-tg-link").href = data.deep_link_url;
-      $("tg-modal").classList.remove("hidden");
-    }
-  });
-
-  $("copy-tg-code-btn").addEventListener("click", () => navigator.clipboard.writeText($("tg-code-box").textContent));
-  $("close-modal-btn").addEventListener("click", () => $("tg-modal").classList.add("hidden"));
-
-  async function hydrateChatFromHistory(hist) {
-    if (hist.csrf_token) csrfToken = hist.csrf_token;
-    const pName = hist.persona_name || "Алиса";
-    const firstLetter = pName.trim().charAt(0).toUpperCase() || "А";
-    $("chat-persona-name").textContent = pName;
-    if ($("header-avatar-letter")) $("header-avatar-letter").textContent = firstLetter;
-    if ($("modal-avatar-letter")) $("modal-avatar-letter").textContent = firstLetter;
-    if ($("modal-persona-title")) {
-      $("modal-persona-title").textContent = hist.persona_age ? `${pName}, ${hist.persona_age}` : pName;
-    }
-    if ($("modal-persona-location")) $("modal-persona-location").textContent = hist.persona_location || "";
-    if ($("modal-persona-bio")) $("modal-persona-bio").textContent = hist.persona_bio || "";
-    $("messages-list").innerHTML = "";
-    (hist.messages || []).forEach((m) => appendBubble(m, false));
-    $("landing-view").classList.remove("active");
-    $("chat-view").classList.add("active");
-    connectWs();
-  }
-
-  $("gen-device-code-btn").addEventListener("click", async () => {
-    const res = await fetch("/api/v1/device-link/create", {
-      method: "POST",
-      headers: { "X-CSRF-Token": csrfToken },
-    });
-    const box = $("device-code-display");
-    if (res.ok) {
-      const data = await res.json();
-      box.textContent = data.link_code;
-      box.title = `Действует до ${data.expires_at}`;
-      box.classList.remove("hidden");
-    } else {
-      const err = await res.json().catch(() => ({}));
-      box.classList.add("hidden");
-      alert(err.error || "Не удалось создать код");
-    }
-  });
-
-  $("claim-device-code-btn").addEventListener("click", async () => {
-    const code = $("device-code-input").value.trim();
-    if (!code) return;
-    const res = await fetch("/api/v1/device-link/claim", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-      body: JSON.stringify({ code }),
-    });
-    if (res.ok) {
-      $("profile-modal").classList.add("hidden");
-      const histRes = await fetch("/api/v1/history");
-      if (histRes.ok) {
-        await hydrateChatFromHistory(await histRes.json());
+      });
+      if (res.ok) {
+        const data = await res.json();
+        $("tg-code-box").textContent = data.link_code;
+        $("open-tg-link").href = data.deep_link_url;
+        $("tg-modal").classList.remove("hidden");
       }
-    } else {
-      const err = await res.json().catch(() => ({}));
-      alert(err.error || "Не удалось привязать устройство");
+    });
+    $("copy-tg-code-btn").addEventListener("click", () => navigator.clipboard.writeText($("tg-code-box").textContent));
+    $("close-modal-btn").addEventListener("click", () => $("tg-modal").classList.add("hidden"));
+    async function hydrateChatFromHistory(hist) {
+      if (hist.csrf_token) csrfToken = hist.csrf_token;
+      const pName = hist.persona_name || "Алиса";
+      const firstLetter = pName.trim().charAt(0).toUpperCase() || "А";
+      $("chat-persona-name").textContent = pName;
+      if ($("header-avatar-letter")) $("header-avatar-letter").textContent = firstLetter;
+      if ($("modal-avatar-letter")) $("modal-avatar-letter").textContent = firstLetter;
+      if ($("modal-persona-title")) {
+        $("modal-persona-title").textContent = hist.persona_age ? ${pName}, ${hist.persona_age} : pName;
+      }
+      if ($("modal-persona-location")) $("modal-persona-location").textContent = hist.persona_location || "";
+      if ($("modal-persona-bio")) $("modal-persona-bio").textContent = hist.persona_bio || "";
+      msgCache.clear();
+      $("messages-list").innerHTML = "";
+      (hist.messages || []).forEach((m) => appendBubble(m, false));
+      $("landing-view").classList.remove("active");
+      $("chat-view").classList.add("active");
+      connectWs();
     }
-  });
-
-  async function syncNewMessages() {
-    if (document.visibilityState !== "visible" || pendingBubbles.length > 0) return;
-    if (!$("chat-view").classList.contains("active")) return;
-    try {
-      const res = await fetch("/api/v1/history");
-      if (!res.ok) return;
-      const hist = await res.json();
-      for (const m of hist.messages || []) {
-        if (m.id && !msgCache.has(m.id)) {
+    $("gen-device-code-btn").addEventListener("click", async () => {
+      const res = await fetch("/api/v1/device-link/create", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken },
+      });
+      const box = $("device-code-display");
+      if (res.ok) {
+        const data = await res.json();
+        box.textContent = data.link_code;
+        box.title = Действует до ${data.expires_at};
+        box.classList.remove("hidden");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        box.classList.add("hidden");
+        alert(err.error || "Не удалось создать код");
+      }
+    });
+    $("claim-device-code-btn").addEventListener("click", async () => {
+      const code = $("device-code-input").value.trim();
+      if (!code) return;
+      const res = await fetch("/api/v1/device-link/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ code }),
+      });
+      if (res.ok) {
+        $("profile-modal").classList.add("hidden");
+        const histRes = await fetch("/api/v1/history");
+        if (histRes.ok) {
+          await hydrateChatFromHistory(await histRes.json());
+        }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || "Не удалось привязать устройство");
+      }
+    });
+    async function syncNewMessages() {
+      if (document.visibilityState !== "visible" || pendingBubbles.length > 0) return;
+      if (!$("chat-view").classList.contains("active")) return;
+      try {
+        const res = await fetch("/api/v1/history");
+        if (!res.ok) return;
+        const hist = await res.json();
+        const renderedBubbles = Array.from(document.querySelectorAll("#messages-list .bubble"));
+        for (const m of hist.messages || []) {
+          if (!m.id || msgCache.has(m.id)) continue;
+          const content = (m.content || "").trim();
+          const roleClass = m.role === "user" ? "user" : "assistant";
+          const existingEl = renderedBubbles.find(
+            (el) =>
+            !el.dataset.msgId &&
+            el.classList.contains(roleClass) &&
+            (el.querySelector(".bubble-text")?.textContent || "").trim() === content
+          );
+          if (existingEl) {
+            existingEl.dataset.msgId = String(m.id);
+            msgCache.set(m.id, m);
+            continue;
+          }
           appendBubble(m, false);
         }
-      }
-    } catch {}
-  }
-
-  setInterval(syncNewMessages, 4000);
-
-  (async () => {
-    try {
-      const probe = await fetch("/api/v1/history");
-      if (probe.ok) {
-        const hist = await probe.json();
-        await hydrateChatFromHistory(hist);
-      }
-    } catch {}
-  })();
-
+      } catch {}
+    }
+    setInterval(syncNewMessages, 4000);
+    (async () => {
+      try {
+        const probe = await fetch("/api/v1/history");
+        if (probe.ok) {
+          const hist = await probe.json();
+          await hydrateChatFromHistory(hist);
+        }
+      } catch {}
+    })();
 })();
