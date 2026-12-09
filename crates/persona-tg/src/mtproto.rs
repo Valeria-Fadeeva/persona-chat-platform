@@ -21,7 +21,10 @@ use grammers_client::{
     Client,
     message::InputMessage,
     peer::Peer,
-    tl::{functions::account::UpdateStatus, types::SendMessageTypingAction},
+    tl::{
+        functions::{account::UpdateStatus, updates::GetState},
+        types::SendMessageTypingAction,
+    },
     update::Update,
 };
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
@@ -202,6 +205,7 @@ async fn run_userbot_once(
         let sent_msg_ids = Arc::clone(&sent_msg_ids);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut state_sync_ticker = tokio::time::interval(Duration::from_secs(10));
             let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
             let mut failures = 0u32;
             loop {
@@ -219,17 +223,24 @@ async fn run_userbot_once(
                         .await
                         {
                             Ok(()) => failures = 0,
-                            Err(err) => {
-                                failures += 1;
-                                warn!("persona-tg: ошибка диспетчера MTProto: {err:#}");
-                                if failures >= 3 {
-                                    let _ = dispatch_err_tx.send(
-                                        err.context("3 неудачные отправки MTProto подряд"),
-                                    );
-                                    break;
-                                }
-                            }
+                     Err(err) => {
+                         failures += 1;
+                         warn!("persona-tg: ошибка диспетчера MTProto: {err:#}");
+                         if failures >= 3 {
+                             let _ = dispatch_err_tx.send(
+                                 err.context("3 неудачные отправки MTProto подряд"),
+                             );
+                             break;
+                         }
+                     }
                         }
+                    }
+                    _ = state_sync_ticker.tick() => {
+                        let _ = tokio::time::timeout(
+                            request_timeout,
+                            client.invoke(&GetState {}),
+                        )
+                        .await;
                     }
                     _ = proactive_ticker.tick() => {
                         let _guard = proactive_lock.lock().await;
