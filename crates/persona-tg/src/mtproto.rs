@@ -275,9 +275,10 @@ async fn run_userbot_once(
     .await
     .context("stream_updates по таймауту")?
     .map_err(|err| anyhow::anyhow!("stream_updates: {err}"))?;
-    info!("persona-tg: MTProto Userbot-контур запущен (SQLite-очередь + 15s catch_up)");
+
+    info!("persona-tg: MTProto Userbot-контур запущен (SQLite-очередь)");
     loop {
-        let next_res = tokio::select! {
+        let update = tokio::select! {
             biased;
             res = &mut dispatch_err_rx => {
                 if let Ok(err) = res {
@@ -286,22 +287,11 @@ async fn run_userbot_once(
                 }
                 return Ok(());
             }
-            step = tokio::time::timeout(Duration::from_secs(15), updates.next()) => step,
+            upd = updates.next() => upd.context("поток обновлений MTProto")?,
         };
-        let update = match next_res {
-            Ok(Ok(upd)) => upd,
-            Ok(Err(err)) => {
-                let _ = updates.sync_update_state().await;
-                return Err(err).context("поток обновлений MTProto");
-            }
-            Err(_) => {
-                // Каждые 15 секунд тишины синхронизируем state и возвращаем Ok(()),
-                // чтобы reconnect_loop пересоздал SenderPool с catch_up: true (updates.getDifference).
-                let _ = updates.sync_update_state().await;
-                return Ok(());
-            }
-        };
+
         let _ = updates.sync_update_state().await;
+
         let cfg = Arc::clone(&cfg);
         let orchestrator = orchestrator.clone();
         let peer_refs = Arc::clone(&peer_refs);
@@ -317,10 +307,10 @@ async fn run_userbot_once(
                 &seen_in_msgs,
                 update,
             )
-            .await
-            {
-                warn!("persona-tg: ошибка обработки обновления MTProto: {err:#}");
-            }
+                .await
+                {
+                    warn!("persona-tg: ошибка обработки обновления MTProto: {err:#}");
+                }
         });
     }
 }
