@@ -2,6 +2,7 @@
   let csrfToken = "";
   let ws = null;
   let replyTo = null;
+  let isGenerating = false;
   const msgCache = new Map();
   const pendingBubbles = [];
 
@@ -139,6 +140,7 @@
     socket.onmessage = (ev) => {
       const data = JSON.parse(ev.data);
       if (data.type === "typing") {
+        isGenerating = Boolean(data.active);
         $("peer-status").textContent = data.active ? "печатает..." : "в сети";
       } else if (data.type === "read_ack") {
         pendingBubbles.forEach((item) => {
@@ -157,6 +159,7 @@
           appendBubble(data.message, false);
         }
       } else if (data.type === "bubble") {
+        isGenerating = false;
         $("peer-status").textContent = "в сети";
         appendBubble(data.message, false);
       } else if (data.type === "error") {
@@ -339,29 +342,37 @@
       }
     });
     async function syncNewMessages() {
-      if (document.visibilityState !== "visible" || pendingBubbles.length > 0) return;
+      if (document.visibilityState !== "visible" || pendingBubbles.length > 0 || isGenerating) return;
       if (!$("chat-view").classList.contains("active")) return;
       try {
         const res = await fetch("/api/v1/history");
         if (!res.ok) return;
         const hist = await res.json();
+        const messages = hist.messages || [];
+        const hasUnseen = messages.some((m) => m.id && !msgCache.has(m.id));
+        if (!hasUnseen) return;
+
         const renderedBubbles = Array.from(document.querySelectorAll("#messages-list .bubble"));
-        for (const m of hist.messages || []) {
+        let needFullHydrate = false;
+        for (const m of messages) {
           if (!m.id || msgCache.has(m.id)) continue;
-          const content = (m.content || "").trim();
+          const content = (m.content || "").replace(/\s+/g, " ").trim();
           const roleClass = m.role === "user" ? "user" : "assistant";
           const existingEl = renderedBubbles.find(
             (el) =>
-            !el.dataset.msgId &&
-            el.classList.contains(roleClass) &&
-            (el.querySelector(".bubble-text")?.textContent || "").trim() === content
+              !el.dataset.msgId &&
+              el.classList.contains(roleClass) &&
+              (el.querySelector(".bubble-text")?.textContent || "").replace(/\s+/g, " ").trim() === content
           );
           if (existingEl) {
             existingEl.dataset.msgId = String(m.id);
             msgCache.set(m.id, m);
-            continue;
+          } else {
+            needFullHydrate = true;
           }
-          appendBubble(m, false);
+        }
+        if (needFullHydrate) {
+          await hydrateChatFromHistory(hist);
         }
       } catch {}
     }
