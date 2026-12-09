@@ -21,7 +21,10 @@ use grammers_client::{
     Client,
     message::InputMessage,
     peer::Peer,
-    tl::{functions::account::UpdateStatus, types::SendMessageTypingAction},
+    tl::{
+        functions::{account::UpdateStatus, messages::GetDialogs},
+        types::{InputPeerEmpty, SendMessageTypingAction},
+    },
     update::Update,
 };
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
@@ -348,7 +351,11 @@ async fn handle_update(
             return Ok(());
         }
         if let Some(peer) = message.peer()
-            && let Ok(Some(peer_ref)) = peer.to_ref().await
+        && let Ok(Some(peer_ref)) = peer.to_ref().await
+        {
+            peer_refs.lock().await.insert(chat_id, peer_ref);
+        } else if let Some(sender) = message.sender()
+        && let Ok(Some(peer_ref)) = sender.to_ref().await
         {
             peer_refs.lock().await.insert(chat_id, peer_ref);
         }
@@ -411,17 +418,11 @@ async fn handle_update(
         }
         _ => (None, None),
     };
-    let peer_ref = match message.peer() {
-        Some(peer) => peer
-            .to_ref()
-            .await
-            .map_err(|err| anyhow::anyhow!("to_ref: {err}"))?,
-        None => None,
-    };
-    let Some(peer_ref) = peer_ref else {
-        return Ok(());
-    };
-    peer_refs.lock().await.insert(chat_id, peer_ref);
+    if let Some(peer) = message.peer()
+        && let Ok(Some(peer_ref)) = peer.to_ref().await
+    {
+        peer_refs.lock().await.insert(chat_id, peer_ref);
+    }
     let now = Utc::now();
     let decision =
         queue::classify_incoming(cfg, &orchestrator.pool, chat_id, &tg_user_id, text, now).await?;
@@ -742,6 +743,17 @@ async fn resolve_peer_ref(
     if let Some(peer_ref) = peer_refs.lock().await.get(&chat_id).cloned() {
         return Ok(Some(peer_ref));
     }
+    let _ = client
+    .invoke(&GetDialogs {
+        exclude_pinned: false,
+        folder_id: None,
+        offset_date: 0,
+        offset_id: 0,
+        offset_peer: InputPeerEmpty {}.into(),
+            limit: 20,
+            hash: 0,
+    })
+    .await;
     let mut dialogs = client.iter_dialogs();
     while let Some(dialog) = dialogs.next().await? {
         if dialog.peer_id().bot_api_dialog_id() == Some(chat_id) {
