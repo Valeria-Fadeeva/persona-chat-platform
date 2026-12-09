@@ -10,7 +10,7 @@ database_path = "/var/lib/persona-chat-platform/data/persona.db"
 prompts_dir = "/etc/persona-chat-platform/prompts"
 system_prompt_file = "persona_system.md"
 max_body_bytes = 16384
-max_message_chars = 1000
+max_message_chars = 4000
 history_limit = 50
 debounce_window_ms = 1800
 
@@ -31,21 +31,21 @@ chat_endpoint = "/v1/chat/completions"
 models_endpoint = "/v1/models"
 model_name = "WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf"
 # Контекст одного слота llama.cpp для WaifuGemma4-26B-A4B (--ctx-size)
-slot_ctx_tokens = 8192
+slot_ctx_tokens = 65536
 # Компакция при достижении 75% слота (6144 токена при 8192)
 compaction_threshold_ratio = 0.75
 trust_tier_header = "X-Trust-Tier"
 trust_tier_value = "untrusted_persona"
-request_timeout_secs = 45
+request_timeout_secs = 180
 max_concurrent_slots = 2
 api_key_env = "AI_GW_KEY_PERSONA"
 
 # Параметры гибридного маршрутизатора мышления (Per-Request Routing)
-thinking_word_threshold = 15
-thinking_budget_tokens = 120
+thinking_word_threshold = 20
+thinking_budget_tokens = 256
 preserve_thinking_window = 2
-fast_max_tokens = 90
-thoughtful_max_tokens = 220
+fast_max_tokens = 512
+thoughtful_max_tokens = 1024
 
 # Параметры сэмплирования
 temperature = 0.85
@@ -55,9 +55,9 @@ min_p = 0.00
 dry_multiplier = 0.8
 
 # Параметры постобработки баблов и имитации набора
-bubble_merge_max_chars = 90
-bubble_merge_max_words = 18
-max_bubbles_per_turn = 2
+bubble_merge_max_chars = 240
+bubble_merge_max_words = 45
+max_bubbles_per_turn = 4
 typing_ms_per_char = 45
 typing_jitter_min_ms = 400
 typing_jitter_max_ms = 1100
@@ -132,6 +132,7 @@ api_hash_env = "TELEGRAM_API_HASH"
 phone_env = "TELEGRAM_PHONE"
 password_2fa_env = "TELEGRAM_2FA_PASSWORD"
 manual_pause_secs = 300
+boundary_cooldown_secs = 1800
 
 [telegram.proxy]
 mode = "auto_cascade"
@@ -147,5 +148,5 @@ offline_retry_interval_secs = 1800
 scan_socks5_ports = [1080, 10808, 2080, 7890]
 tor_ports = [9050, 9150]
 allow_tor_fallback = true
-# vpn_systemd_unit = "amnezia-socks.service"
+# vpn_systemd_unit = "awg-quick@tg.service"
 apply_to_bot_api = true

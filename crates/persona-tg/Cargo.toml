@@ -18,6 +18,9 @@ persona-core = { version = "0.1.0", path = "../persona-core" }
 persona-security = { version = "0.1.0", path = "../persona-security" }
 rand = "0.10.4"
 reqwest = { version = "0.12.28", default-features = false, features = ["native-tls"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "ring"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite-unbundled", "migrate", "chrono", "uuid"] }
 teloxide = { version = "0.17.0", features = ["macros"] }
 tokio = { version = "1.54.1", features = ["full"] }

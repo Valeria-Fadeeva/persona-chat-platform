@@ -23,11 +23,15 @@
 
 При работе с любым из языков экосистемы применяются строгие стандарты безопасности, типизации и стиля:
 
-* **Rust (`edition = "2024"`, лицензия `AGPL-3.0-or-later`):**
-  * Запрещено вручную вписывать версии зависимостей в `Cargo.toml` — только через CLI `cargo add <crate> [--features ...]` и `cargo update`.
+* **Лицензия `AGPL-3.0-or-later`**
+
+* **Rust (`edition = "2024"`):**
+  * Запрещено вручную вписывать версии зависимостей в `Cargo.toml` — только через CLI `cargo add -q <crate> [--features ...]` и `cargo update -q`.
+  * Для экономии контекстного окна при запуске `cargo add`, `cargo build` и `cargo check` всегда передавать флаг `--quiet` (`-q`), а для тестов использовать `cargo test --workspace -- --quiet` (чтобы выводить только упавшие тесты без многостраничных логов скачивания индексов и списка всех зелёных тестов).
   * Запрещены `.unwrap()`, `.expect()`, `panic!()` в продакшен-коде (`crates/*/src/**`); ошибки оформляются через `thiserror` в библиотеках и `anyhow` в бинарниках.
   * Все SQL-запросы выполняются только параметризованно (`sqlx`), без склейки строк.
-  * Перед завершением обязательны: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+  * Перед завершением обязательны: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --quiet`.
+
 * **Dart / Flutter:**
   * Строгая звуковая типизация (`strict-casts`, `strict-raw-types`), запрет `dynamic` без необходимости, очистка контроллеров/стримов в `dispose()`, форматирование `dart format` и проверка `flutter analyze` / `dart analyze`.
 * **TypeScript / JavaScript:**

@@ -17,6 +17,7 @@
 # Packaging artifacts
 /packaging/pkg/
 /packaging/src/
+/packaging/persona-chat-platform/
 *.pkg.tar.zst
 *.pkg.tar.xz
 packaging/*.sig

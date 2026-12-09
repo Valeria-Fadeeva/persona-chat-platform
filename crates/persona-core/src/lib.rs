@@ -23,5 +23,6 @@ pub mod output_guard;
 pub mod telegram_state;
 mod text;
 pub mod tg_importer;
+pub mod tg_queue;
 pub mod time_context;
 pub mod weibull;

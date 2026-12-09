@@ -188,7 +188,10 @@ mod tests {
     #[test]
     fn bubble_splitter_merges_short_and_splits_long() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-        let cfg = crate::config::AppConfig::load(&path).unwrap().llm;
+        let mut cfg = crate::config::AppConfig::load(&path).unwrap().llm;
+        cfg.bubble_merge_max_chars = 90;
+        cfg.bubble_merge_max_words = 18;
+        cfg.max_bubbles_per_turn = 2;
 
         let short = "Привет) || Как ты?";
         assert_eq!(split_into_bubbles(short, &cfg), vec!["Привет) Как ты?"]);

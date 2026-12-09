@@ -492,12 +492,18 @@ pub struct TelegramConfig {
     pub password_2fa_env: Option<String>,
     #[serde(default = "default_manual_pause_secs")]
     pub manual_pause_secs: u64,
+    #[serde(default = "default_boundary_cooldown_secs")]
+    pub boundary_cooldown_secs: u64,
     #[serde(default)]
     pub proxy: TelegramProxyConfig,
 }
 
 fn default_manual_pause_secs() -> u64 {
     300
+}
+
+fn default_boundary_cooldown_secs() -> u64 {
+    1800
 }
 
 impl TelegramConfig {
@@ -573,6 +579,11 @@ impl AppConfig {
                 "telegram.manual_pause_secs должен быть > 0".into(),
             ));
         }
+        if self.telegram.boundary_cooldown_secs == 0 {
+            return Err(CoreError::Config(
+                "telegram.boundary_cooldown_secs должен быть > 0".into(),
+            ));
+        }
         if self.telegram.enabled {
             if !self.telegram.userbot_enabled && !self.telegram.bot_api_enabled {
                 return Err(CoreError::Config(
@@ -606,7 +617,7 @@ mod tests {
         assert_eq!(cfg.llm.port, 11440);
         assert_eq!(cfg.llm.chat_endpoint, "/v1/chat/completions");
         assert!(cfg.llm.chat_url().ends_with("/v1/chat/completions"));
-        assert_eq!(cfg.llm.slot_ctx_tokens, 8192);
+        assert_eq!(cfg.llm.slot_ctx_tokens, 65536);
         assert!((cfg.llm.compaction_threshold_ratio - 0.75).abs() < f32::EPSILON);
         assert_eq!(cfg.memory.bge.vector_dim, 1024);
         assert!(cfg.identity_linker.auto_link_threshold >= 0.92);
@@ -661,6 +672,7 @@ mod tests {
         );
         assert_eq!(cfg.telegram.phone_env.as_deref(), Some("TELEGRAM_PHONE"));
         assert_eq!(cfg.telegram.manual_pause_secs, 300);
+        assert_eq!(cfg.telegram.boundary_cooldown_secs, 1800);
     }
 
     #[test]
@@ -678,6 +690,7 @@ mod tests {
                     && !trimmed.starts_with("api_hash_env")
                     && !trimmed.starts_with("phone_env")
                     && !trimmed.starts_with("manual_pause_secs")
+                    && !trimmed.starts_with("boundary_cooldown_secs")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -685,6 +698,7 @@ mod tests {
         cfg.validate().expect("defaults must validate");
         assert!(cfg.owner.canonical_person_id.is_empty());
         assert_eq!(cfg.telegram.manual_pause_secs, 300);
+        assert_eq!(cfg.telegram.boundary_cooldown_secs, 1800);
     }
 
     #[test]

@@ -204,6 +204,11 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/admin/tasks/{id}",
             put(handlers::admin_update_task).delete(handlers::admin_delete_task),
         )
+        .route("/api/v1/admin/tg-queue", get(handlers::admin_tg_queue))
+        .route(
+            "/api/v1/admin/tg-queue/{chat_id}/flush",
+            post(handlers::admin_flush_tg_queue),
+        )
         .route(
             "/api/v1/session/challenge",
             post(handlers::session_challenge),

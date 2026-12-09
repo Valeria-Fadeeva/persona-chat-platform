@@ -225,6 +225,28 @@ pub async fn get_or_create_user(
     Ok((user, person, true))
 }
 
+/// `trust_score` и `is_banned` пользователя Telegram по внешнему ID.
+///
+/// Отсутствие записи означает ещё не созданного пользователя: доверие по умолчанию 100,
+/// блокировки нет. Значение читается диспетчером очереди до вызова оркестратора.
+pub async fn telegram_user_trust(pool: &SqlitePool, external_id: &str) -> CoreResult<(i32, bool)> {
+    let row = sqlx::query(
+        "SELECT trust_score, is_banned FROM users \
+         WHERE channel = ?1 AND external_id = ?2",
+    )
+    .bind(ChannelKind::Telegram.as_str())
+    .bind(external_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok((100, false));
+    };
+    Ok((
+        row.try_get("trust_score")?,
+        row.try_get::<i64, _>("is_banned")? != 0,
+    ))
+}
+
 pub async fn get_person(pool: &SqlitePool, person_id: &str) -> CoreResult<PersonRecord> {
     let row = sqlx::query(
         "SELECT id, canonical_name, detected_gender, gender_confidence FROM persons WHERE id = ?1",

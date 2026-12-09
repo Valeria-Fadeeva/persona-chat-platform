@@ -29,6 +29,7 @@ use persona_core::{
     identity_linker::{claim_device_link_code, create_device_link_code, create_web_invite_code},
     telegram_state::{InteractionMode, set_interaction_mode},
     tg_importer::import_telegram_history_file,
+    tg_queue,
 };
 use persona_security::{
     middleware::{format_session_cookie, generate_csp_nonce, security_headers},
@@ -39,7 +40,7 @@ use persona_security::{
     },
     trust::check_honeypot,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
@@ -1048,4 +1049,256 @@ pub async fn admin_delete_task(
     Ok(attach_security_headers(
         StatusCode::NO_CONTENT.into_response(),
     ))
+}
+
+/// Строка очереди Telegram для административного просмотра (SPEC_9).
+#[derive(Debug, Serialize)]
+struct AdminTgQueueRow {
+    id: i64,
+    channel: &'static str,
+    chat_id: i64,
+    tg_user_id: String,
+    text: String,
+    status: &'static str,
+    wait_reason: &'static str,
+    respond_after: i64,
+    retry_count: i32,
+    skip_reason: Option<String>,
+    received_at: String,
+}
+
+pub async fn admin_tg_queue(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, WebError> {
+    require_owner_session(&st, peer, &headers).await?;
+    let rows = tg_queue::list_recent(&st.pool)
+        .await
+        .map_err(admin_core_err)?;
+    let view: Vec<AdminTgQueueRow> = rows
+        .into_iter()
+        .map(|row| AdminTgQueueRow {
+            id: row.id,
+            channel: row.channel.as_str(),
+            chat_id: row.chat_id,
+            tg_user_id: row.tg_user_id,
+            text: row.text,
+            status: row.status.as_str(),
+            wait_reason: row.wait_reason.as_str(),
+            respond_after: row.respond_after,
+            retry_count: row.retry_count,
+            skip_reason: row.skip_reason,
+            received_at: row.received_at,
+        })
+        .collect();
+    Ok(attach_security_headers(Json(view).into_response()))
+}
+
+pub async fn admin_flush_tg_queue(
+    State(st): State<Arc<WebState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(chat_id): Path<i64>,
+) -> Result<Response, WebError> {
+    let sess = require_owner_session(&st, peer, &headers).await?;
+    verify_admin_csrf(&st, &headers, &sess)?;
+    let flushed = tg_queue::flush_chat(&st.pool, chat_id, Utc::now().timestamp())
+        .await
+        .map_err(admin_core_err)?;
+    Ok(attach_security_headers(
+        Json(json!({ "flushed": flushed })).into_response(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path as StdPath, PathBuf},
+    };
+
+    use axum::{body::to_bytes, http::HeaderName};
+    use persona_core::{
+        config::AppConfig,
+        db::init_sqlite_pool,
+        orchestrator::ChatOrchestrator,
+        tg_queue::{IncomingMessage, QueueChannel, QueueStatus, WaitReason},
+    };
+    use persona_security::{
+        middleware::SESSION_COOKIE_NAME, rate_limit::SecurityGate,
+        session::create_session as create_security_session,
+    };
+
+    use super::*;
+    use crate::state::WebState;
+
+    fn temp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("persona-web-tg-queue-{}", Uuid::now_v7()));
+        fs::create_dir_all(&root).expect("create temp dir");
+        root
+    }
+
+    async fn make_state(root: &StdPath) -> Arc<WebState> {
+        let mut cfg = AppConfig::load(
+            &StdPath::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml"),
+        )
+        .expect("load example config");
+        cfg.server.database_path = root.join("persona.db").to_string_lossy().into_owned();
+        cfg.server.prompts_dir = root.to_string_lossy().into_owned();
+        cfg.server.system_prompt_file = "persona_system.md".into();
+        cfg.owner.canonical_person_id = format!("owner-{}", Uuid::now_v7());
+        cfg.validate().expect("test config validates");
+
+        let pool = init_sqlite_pool(StdPath::new(&cfg.server.database_path))
+            .await
+            .expect("migrate temp sqlite");
+        let cfg = Arc::new(cfg);
+        let orchestrator =
+            ChatOrchestrator::new((*cfg).clone(), pool.clone()).expect("create test orchestrator");
+        let security = SecurityGate::new(
+            cfg.security.rate_limit_per_ip_per_min,
+            cfg.security.rate_limit_per_session_per_min,
+            cfg.llm.max_concurrent_slots,
+            b"test-hmac-secret".to_vec(),
+        );
+        Arc::new(WebState {
+            cfg,
+            pool,
+            orchestrator,
+            security,
+            dav_feed_token: "test-dav".into(),
+        })
+    }
+
+    fn owner_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={token}")
+                .parse()
+                .expect("cookie header"),
+        );
+        headers.insert(header::USER_AGENT, HeaderValue::from_static("admin-test"));
+        headers
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        serde_json::from_slice(&body).expect("json response")
+    }
+
+    #[tokio::test]
+    async fn admin_tg_queue_lists_owner_rows_and_flushes_pending() {
+        let root = temp_root();
+        let st = make_state(&root).await;
+        let peer: SocketAddr = "127.0.0.1:34567".parse().expect("peer");
+        let now = Utc::now().to_rfc3339();
+        let owner_ext_id = format!("owner-ext-{}", Uuid::now_v7());
+        let user_id = Uuid::now_v7().to_string();
+
+        sqlx::query(
+            "INSERT INTO persons (id, canonical_name, detected_gender, gender_confidence, notes, \
+             created_at, updated_at) VALUES (?1, ?2, 'unknown', 0.0, NULL, ?3, ?3)",
+        )
+        .bind(&st.cfg.owner.canonical_person_id)
+        .bind("Владелица")
+        .bind(&now)
+        .execute(&st.pool)
+        .await
+        .expect("insert owner person");
+
+        sqlx::query(
+            "INSERT INTO users (id, person_id, channel, external_id, tg_username, display_name, \
+             created_at, last_seen_at, trust_score, is_banned, ban_reason) \
+             VALUES (?1, ?2, 'web', ?3, NULL, NULL, ?4, ?4, 100, 0, NULL)",
+        )
+        .bind(&user_id)
+        .bind(&st.cfg.owner.canonical_person_id)
+        .bind(&owner_ext_id)
+        .bind(&now)
+        .execute(&st.pool)
+        .await
+        .expect("insert owner user");
+
+        let (token, session_id) =
+            create_security_session(&st.pool, &user_id, peer.ip(), "admin-test", 1)
+                .await
+                .expect("create owner session");
+
+        let chat_id = 10_001_i64;
+        let inserted = tg_queue::enqueue_incoming(
+            &st.pool,
+            IncomingMessage {
+                channel: QueueChannel::Mtproto,
+                chat_id,
+                chat_type: "private",
+                tg_user_id: &owner_ext_id,
+                tg_username: None,
+                display_name: None,
+                external_msg_id: 101,
+                reply_to_external_id: None,
+                text: "первая пачка",
+                status: QueueStatus::Pending,
+                wait_reason: WaitReason::OwnerIntervention,
+                respond_after: Utc::now().timestamp() + 3_600,
+                received_at: &now,
+            },
+        )
+        .await
+        .expect("enqueue queue row");
+        assert!(inserted);
+
+        let response = admin_tg_queue(
+            State(Arc::clone(&st)),
+            ConnectInfo(peer),
+            owner_headers(&token),
+        )
+        .await
+        .expect("list queue");
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = response_json(response).await;
+        assert_eq!(listed.as_array().map(Vec::len), Some(1));
+        assert_eq!(listed[0]["chat_id"], chat_id);
+        assert_eq!(listed[0]["status"], "pending");
+        assert_eq!(listed[0]["wait_reason"], "owner_intervention");
+
+        let mut post_headers = owner_headers(&token);
+        post_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        post_headers.insert(
+            HeaderName::from_static("sec-fetch-site"),
+            HeaderValue::from_static("same-origin"),
+        );
+        post_headers.insert(
+            HeaderName::from_static("x-csrf-token"),
+            issue_csrf_token(&st.security.hmac_secret, &session_id)
+                .parse()
+                .expect("csrf header"),
+        );
+
+        let response = admin_flush_tg_queue(
+            State(Arc::clone(&st)),
+            ConnectInfo(peer),
+            post_headers,
+            Path(chat_id),
+        )
+        .await
+        .expect("flush queue");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["flushed"], 1);
+
+        let response = admin_tg_queue(State(st), ConnectInfo(peer), owner_headers(&token))
+            .await
+            .expect("list queue after flush");
+        let listed = response_json(response).await;
+        let respond_after = listed[0]["respond_after"].as_i64().expect("respond_after");
+        assert!(respond_after <= Utc::now().timestamp());
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

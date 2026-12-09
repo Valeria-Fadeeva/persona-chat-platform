@@ -20,6 +20,9 @@ pub enum CoreError {
     #[error("ошибка базы данных SQLite: {0}")]
     Database(#[from] sqlx::Error),
 
+    #[error("ошибка состояния SQLite: {0}")]
+    Storage(String),
+
     #[error("ошибка миграции базы данных: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
 

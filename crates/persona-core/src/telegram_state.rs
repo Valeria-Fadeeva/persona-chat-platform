@@ -123,6 +123,17 @@ pub async fn is_manually_paused(
     Ok(until.is_some_and(|ts| ts > now_ts))
 }
 
+/// Абсолютный `manual_pause_until` владельца, если пауза задана.
+pub async fn manual_pause_until(pool: &SqlitePool, person_id: &str) -> CoreResult<Option<i64>> {
+    let until: Option<i64> =
+        sqlx::query_scalar("SELECT manual_pause_until FROM persons WHERE id = ?1")
+            .bind(person_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    Ok(until)
+}
+
 /// Создать или обновить привязку Telegram-чата к канонической личности.
 pub async fn upsert_telegram_chat(
     pool: &SqlitePool,

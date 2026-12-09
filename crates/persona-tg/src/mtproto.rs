@@ -5,6 +5,9 @@
 
 //! MTProto Userbot-контур на `grammers`: инкогнито-вход, поток обновлений,
 //! перехват исходящих реплик владельца и отправка ответов через того же пользователя.
+//!
+//! SPEC_9: цикл чтения `updates` только принимает сообщения и пишет их в
+//! `tg_message_queue`; генерация и отправка живут в отдельном диспетчере с тиком 1 с.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -28,18 +31,18 @@ use grammers_session::{
 };
 use persona_core::{
     config::{AppConfig, TelegramConfig},
-    orchestrator::{ActorRole, ChatOrchestrator},
+    orchestrator::ChatOrchestrator,
     telegram_state,
+    tg_queue::{self, IncomingMessage, QueueChannel, QueueStatus, WaitReason},
 };
 use tokio::{sync::Mutex, time::sleep};
 use tracing::{info, warn};
 
 use crate::{
-    CatchupMessage, PendingPayloads, ProactiveLock, catchup_and_reconcile,
+    CatchupMessage, LlmSemaphore, ProactiveLock, catchup_and_reconcile,
     connector::{self, ActiveTelegramTransport},
-    debouncer::{MergedTgBatch, PendingTgMessage, TgChatType, TgDebouncer},
-    defer_message, deliver_reply, generate_telegram_reply, note_sent_reply, scheduler,
-    take_deferred,
+    debouncer::{PendingTgMessage, TgChatType},
+    generate_telegram_reply, note_sent_reply, queue, scheduler,
 };
 
 /// Кэш `PeerRef` для отложенных сообщений, ключ — `chat_id`.
@@ -48,7 +51,10 @@ type PeerRefs = Arc<Mutex<HashMap<i64, PeerRef>>>;
 /// `msg_id`, отправленные этим Userbot, чтобы не считать их перехватом владельца.
 type SentMsgIds = Arc<Mutex<HashSet<i64>>>;
 
-/// Отмена фонового раннера пула при выходе из сессии (в том числе по ошибке).
+/// Набор уже принятых в обработку входящих `(chat_id, msg_id)` для защиты от дублей.
+type SeenInMsgs = Arc<Mutex<HashSet<(i64, i64)>>>;
+
+/// Отмена фонового раннера/диспетчера при выходе из сессии (в том числе по ошибке).
 struct RunnerGuard(tokio::task::JoinHandle<()>);
 
 impl Drop for RunnerGuard {
@@ -57,12 +63,24 @@ impl Drop for RunnerGuard {
     }
 }
 
+/// Через 12 секунд после любого пробуждения диспетчера возвращаем «не в сети».
+struct OfflineGuard(Client);
+
+impl Drop for OfflineGuard {
+    fn drop(&mut self) {
+        let client = self.0.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(12)).await;
+            let _ = client.invoke(&UpdateStatus { offline: true }).await;
+        });
+    }
+}
+
 pub async fn run_userbot(
     cfg: Arc<AppConfig>,
     orchestrator: ChatOrchestrator,
-    debouncer: Arc<TgDebouncer>,
-    payloads: PendingPayloads,
     proactive_lock: ProactiveLock,
+    llm_sem: LlmSemaphore,
     session: Arc<SqliteSession>,
 ) -> anyhow::Result<()> {
     let api_id =
@@ -77,9 +95,8 @@ pub async fn run_userbot(
     connector::reconnect_loop(&cfg.telegram.proxy, "MTProto", |transport| {
         let cfg = Arc::clone(&cfg);
         let orchestrator = orchestrator.clone();
-        let debouncer = Arc::clone(&debouncer);
-        let payloads = Arc::clone(&payloads);
         let proactive_lock = Arc::clone(&proactive_lock);
+        let llm_sem = Arc::clone(&llm_sem);
         let session = Arc::clone(&session);
         let api_hash = api_hash.clone();
         let phone = phone.clone();
@@ -87,9 +104,8 @@ pub async fn run_userbot(
             run_userbot_once(
                 cfg,
                 orchestrator,
-                debouncer,
-                payloads,
                 proactive_lock,
+                llm_sem,
                 session,
                 api_id,
                 api_hash,
@@ -106,9 +122,8 @@ pub async fn run_userbot(
 async fn run_userbot_once(
     cfg: Arc<AppConfig>,
     orchestrator: ChatOrchestrator,
-    debouncer: Arc<TgDebouncer>,
-    payloads: PendingPayloads,
     proactive_lock: ProactiveLock,
+    llm_sem: LlmSemaphore,
     session: Arc<SqliteSession>,
     api_id: i32,
     api_hash: String,
@@ -156,9 +171,10 @@ async fn run_userbot_once(
         .await
         .context("get_me по таймауту")?
         .context("не удалось получить профиль текущего MTProto-аккаунта")?;
+    let me_id = me.raw.id();
     info!(
         "persona-tg: активен MTProto-аккаунт id={} (username={:?})",
-        me.raw.id(),
+        me_id,
         me.username()
     );
 
@@ -170,121 +186,142 @@ async fn run_userbot_once(
     .context("stream_updates по таймауту")?
     .map_err(|err| anyhow::anyhow!("stream_updates: {err}"))?;
 
-    let mut ticker = tokio::time::interval(Duration::from_secs(15));
-    let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
     let peer_refs: PeerRefs = Arc::new(Mutex::new(HashMap::new()));
     let sent_msg_ids: SentMsgIds = Arc::new(Mutex::new(HashSet::new()));
-    let mut dispatch_failures = 0u32;
+    let seen_in_msgs: SeenInMsgs = Arc::new(Mutex::new(HashSet::new()));
 
-    info!("persona-tg: MTProto Userbot-контур запущен");
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if let Err(err) = dispatch_due(
-                    &cfg,
-                    &orchestrator,
-                    &client,
-                    &debouncer,
-                    &payloads,
-                    &peer_refs,
-                    &sent_msg_ids,
-                )
-                .await
-                {
-                    dispatch_failures += 1;
-                    warn!("persona-tg: ошибка отложенной отправки (MTProto): {err:#}");
-                    if dispatch_failures >= 3 {
-                        return Err(err).context("3 неудачные отправки MTProto подряд");
-                    }
-                } else {
-                    dispatch_failures = 0;
-                }
-            }
-            _ = proactive_ticker.tick() => {
-                let _guard = proactive_lock.lock().await;
-                match scheduler::collect_due_proactive_messages(&cfg, &orchestrator).await {
-                    Ok(messages) => {
-                        for (chat_id, text) in messages {
-                            match resolve_peer_ref(&client, &peer_refs, chat_id).await {
-                                Ok(Some(peer_ref)) => {
-                                    if let Err(err) = send_text(
-                                        &client,
-                                        peer_ref,
-                                        &sent_msg_ids,
-                                        &text,
-                                        None,
-                                        request_timeout,
-                                    )
-                                    .await
-                                    {
-                                        warn!(
-                                            "persona-tg: proactive ping (MTProto) в чат {chat_id}: {err:#}"
-                                        );
-                                    }
-                                }
-                                Ok(None) => {
-                                    warn!(
-                                        "persona-tg: proactive ping: чат {chat_id} не найден в MTProto"
+    // Диспетчер живёт отдельно: `updates.next()` больше не конкурирует с таймерами.
+    let (dispatch_err_tx, mut dispatch_err_rx) = tokio::sync::oneshot::channel::<anyhow::Error>();
+    let dispatcher = {
+        let cfg = Arc::clone(&cfg);
+        let orchestrator = orchestrator.clone();
+        let client = client.clone();
+        let proactive_lock = Arc::clone(&proactive_lock);
+        let llm_sem = Arc::clone(&llm_sem);
+        let peer_refs = Arc::clone(&peer_refs);
+        let sent_msg_ids = Arc::clone(&sent_msg_ids);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
+            let mut failures = 0u32;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        match dispatch_due(
+                            &cfg,
+                            &orchestrator,
+                            &client,
+                            &peer_refs,
+                            &sent_msg_ids,
+                            &llm_sem,
+                            request_timeout,
+                        )
+                        .await
+                        {
+                            Ok(()) => failures = 0,
+                            Err(err) => {
+                                failures += 1;
+                                warn!("persona-tg: ошибка диспетчера MTProto: {err:#}");
+                                if failures >= 3 {
+                                    let _ = dispatch_err_tx.send(
+                                        err.context("3 неудачные отправки MTProto подряд"),
                                     );
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        "persona-tg: proactive ping: peer {chat_id}: {err:#}"
-                                    );
+                                    break;
                                 }
                             }
                         }
                     }
-                    Err(err) => {
-                        warn!("persona-tg: proactive scheduler (MTProto): {err:#}");
+                    _ = proactive_ticker.tick() => {
+                        let _guard = proactive_lock.lock().await;
+                        match scheduler::collect_due_proactive_messages(&cfg, &orchestrator).await {
+                            Ok(messages) => {
+                                for (chat_id, text) in messages {
+                                    match resolve_peer_ref(&client, &peer_refs, chat_id).await {
+                                        Ok(Some(peer_ref)) => {
+                                            if let Err(err) = send_text(
+                                                &client,
+                                                peer_ref,
+                                                &sent_msg_ids,
+                                                &text,
+                                                None,
+                                                request_timeout,
+                                            )
+                                            .await
+                                            {
+                                                warn!(
+                                                    "persona-tg: proactive ping (MTProto) в чат {chat_id}: {err:#}"
+                                                );
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            warn!(
+                                                "persona-tg: proactive ping: чат {chat_id} не найден в MTProto"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "persona-tg: proactive ping: peer {chat_id}: {err:#}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!("persona-tg: proactive scheduler (MTProto): {err:#}");
+                            }
+                        }
                     }
                 }
             }
+        })
+    };
+    let _dispatcher_guard = RunnerGuard(dispatcher);
 
-            () = tokio::time::sleep(Duration::from_secs(15)) => {
-                let _ = updates.sync_update_state().await;
-                let _ = tokio::time::timeout(request_timeout, client.get_me()).await;
+    info!("persona-tg: MTProto Userbot-контур запущен (SQLite-очередь)");
+    loop {
+        let update = tokio::select! {
+            biased;
+            res = &mut dispatch_err_rx => {
+                if let Ok(err) = res {
+                    let _ = updates.sync_update_state().await;
+                    return Err(err);
+                }
+                updates.next().await.context("поток обновлений MTProto")?
             }
+            upd = updates.next() => upd.context("поток обновлений MTProto")?,
+        };
+        let _ = updates.sync_update_state().await;
 
-            update = updates.next() => {
-                let update = update.context("поток обновлений MTProto")?;
-                let cfg = Arc::clone(&cfg);
-                let orchestrator = orchestrator.clone();
-                let debouncer = Arc::clone(&debouncer);
-                let payloads = Arc::clone(&payloads);
-                let peer_refs = Arc::clone(&peer_refs);
-                let sent_msg_ids = Arc::clone(&sent_msg_ids);
-                let client = client.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_update(
-                        &cfg,
-                        &orchestrator,
-                        &client,
-                        &debouncer,
-                        &payloads,
-                        &peer_refs,
-                        &sent_msg_ids,
-                        update,
-                    )
-                    .await
-                    {
-                        warn!("persona-tg: ошибка обработки обновления MTProto: {err:#}");
-                    }
-                });
+        let cfg = Arc::clone(&cfg);
+        let orchestrator = orchestrator.clone();
+        let peer_refs = Arc::clone(&peer_refs);
+        let sent_msg_ids = Arc::clone(&sent_msg_ids);
+        let seen_in_msgs = Arc::clone(&seen_in_msgs);
+        tokio::spawn(async move {
+            if let Err(err) = handle_update(
+                &cfg,
+                &orchestrator,
+                me_id,
+                &peer_refs,
+                &sent_msg_ids,
+                &seen_in_msgs,
+                update,
+            )
+            .await
+            {
+                warn!("persona-tg: ошибка обработки обновления MTProto: {err:#}");
             }
-        }
+        });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update(
     cfg: &AppConfig,
     orchestrator: &ChatOrchestrator,
-    client: &Client,
-    debouncer: &TgDebouncer,
-    payloads: &PendingPayloads,
+    me_id: i64,
     peer_refs: &PeerRefs,
     sent_msg_ids: &SentMsgIds,
+    seen_in_msgs: &SeenInMsgs,
     update: Update,
 ) -> anyhow::Result<()> {
     let Update::NewMessage(message) = update else {
@@ -303,13 +340,11 @@ async fn handle_update(
         PeerKind::Chat => TgChatType::Group,
         PeerKind::Channel => TgChatType::Channel,
     };
-
     if message.outgoing() {
         let msg_id = message.id() as i64;
         if sent_msg_ids.lock().await.remove(&msg_id) {
             return Ok(());
         }
-        // Перехват работает только в личных диалогах с собеседниками
         if channel_type != TgChatType::Private {
             return Ok(());
         }
@@ -339,9 +374,15 @@ async fn handle_update(
             )
             .await?;
         }
+        // SPEC_9: владелица ответила сама — накопленная пачка больше не отправляется.
+        queue::mark_owner_takeover(&orchestrator.pool, QueueChannel::Mtproto, chat_id).await?;
         return Ok(());
     }
 
+    let msg_id = message.id() as i64;
+    if !seen_in_msgs.lock().await.insert((chat_id, msg_id)) {
+        return Ok(());
+    }
     let Some(tg_user_id) = message
         .sender_id()
         .and_then(|peer| peer.bot_api_dialog_id())
@@ -349,6 +390,10 @@ async fn handle_update(
     else {
         return Ok(());
     };
+    // SPEC_9: сервисный аккаунт и собственные сообщения не уходят в очередь.
+    if tg_user_id == "777000" || tg_user_id == me_id.to_string() {
+        return Ok(());
+    }
     let (tg_username, display_name) = match message.sender() {
         Some(Peer::User(user)) => {
             let display_name = format!(
@@ -377,107 +422,217 @@ async fn handle_update(
     };
     peer_refs.lock().await.insert(chat_id, peer_ref);
 
-    let msg = PendingTgMessage {
-        tg_user_id,
+    let now = Utc::now();
+    let decision =
+        queue::classify_incoming(cfg, &orchestrator.pool, chat_id, &tg_user_id, text, now).await?;
+    let inserted = queue::enqueue(
+        &orchestrator.pool,
+        QueueChannel::Mtproto,
         chat_id,
-        channel_type,
-        tg_username,
-        display_name,
-        external_msg_id: message.id() as i64,
-        reply_to_external_id: message.reply_to_message_id().map(i64::from),
-        text: text.to_string(),
-        received_at: Utc::now(),
-    };
-
-    if crate::chat_is_paused(orchestrator, chat_id).await? {
-        defer_message(orchestrator, payloads, msg).await?;
-        return Ok(());
-    }
-
-    info!(
-        "persona-tg: входящее сообщение (MTProto) от {} (chat_id={})",
-        msg.tg_user_id, chat_id
-    );
-
-    let Some(batch) = debouncer.push_and_wait(msg).await else {
-        return Ok(());
-    };
-    let request_timeout = Duration::from_secs(cfg.telegram.proxy.request_timeout_secs);
-    deliver(
-        cfg,
-        orchestrator,
-        client,
-        peer_ref,
-        Arc::clone(sent_msg_ids),
-        request_timeout,
-        batch,
+        channel_type.as_str(),
+        &tg_user_id,
+        tg_username.as_deref(),
+        display_name.as_deref(),
+        msg_id,
+        message.reply_to_message_id().map(i64::from),
+        text,
+        decision,
+        now,
     )
-    .await
+    .await?;
+    if inserted {
+        info!(
+            "persona-tg: входящее (MTProto) от {tg_user_id} chat={chat_id} msg={msg_id} → {}",
+            decision.wait_reason.as_str()
+        );
+    }
+    Ok(())
 }
 
-async fn deliver(
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_due(
     cfg: &AppConfig,
     orchestrator: &ChatOrchestrator,
     client: &Client,
-    peer_ref: PeerRef,
-    sent_msg_ids: SentMsgIds,
+    peer_refs: &PeerRefs,
+    sent_msg_ids: &SentMsgIds,
+    llm_sem: &LlmSemaphore,
     request_timeout: Duration,
-    batch: MergedTgBatch,
 ) -> anyhow::Result<()> {
-    // 1. Включаем статус "в сети" и ставим две галочки "прочитано"
+    let now_ts = Utc::now().timestamp();
+    let rows =
+        tg_queue::claim_due_chat_batch(&orchestrator.pool, QueueChannel::Mtproto, now_ts).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let chat_id = rows[0].chat_id;
+    if rows
+        .iter()
+        .any(|row| row.wait_reason == WaitReason::OwnerIntervention)
+    {
+        telegram_state::set_pending_after_pause(&orchestrator.pool, chat_id, false).await?;
+    }
+
+    let Some(peer_ref) = resolve_peer_ref(client, peer_refs, chat_id).await? else {
+        tg_queue::requeue_batch_on_error(
+            &orchestrator.pool,
+            &ids,
+            queue::retry_respond_after(rows[0].retry_count, now_ts),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // Фаза 3 SPEC_9: «в сети» и две галочки только когда пачка реально взята в работу.
     let _ = client.invoke(&UpdateStatus { offline: false }).await;
     let _ = client.mark_as_read(peer_ref).await;
+    let _ = client.mark_as_read(peer_ref).await;
+    let _offline_guard = OfflineGuard(client.clone());
 
-    let (person_id, bubbles) = generate_telegram_reply(orchestrator, batch.clone()).await?;
-    if bubbles.is_empty() {
+    let mut batch = queue::queued_to_batch(&rows)?;
+    let needs_catchup = rows.iter().any(|row| {
+        matches!(
+            row.wait_reason,
+            WaitReason::SleepWindow
+                | WaitReason::OwnerIntervention
+                | WaitReason::BoundaryCooldown
+                | WaitReason::NetworkRetry
+        )
+    });
+    if needs_catchup {
+        let pending = PendingTgMessage {
+            tg_user_id: batch.tg_user_id.clone(),
+            chat_id,
+            channel_type: batch.channel_type,
+            tg_username: batch.tg_username.clone(),
+            display_name: batch.display_name.clone(),
+            external_msg_id: batch.last_external_msg_id,
+            reply_to_external_id: batch.reply_to_external_id,
+            text: batch.combined_text.clone(),
+            received_at: batch.timestamp,
+        };
+        let fresh = fetch_catchup(
+            cfg,
+            orchestrator,
+            client,
+            peer_ref,
+            &pending,
+            sent_msg_ids,
+            request_timeout,
+        )
+        .await?;
+        let outcome = catchup_and_reconcile(orchestrator, &pending, fresh.clone()).await?;
+        enqueue_catchup_rows(orchestrator, chat_id, &fresh, now_ts).await?;
+        if outcome.owner_took_over {
+            tg_queue::mark_batch_skipped(&orchestrator.pool, &ids, "owner_override").await?;
+            return Ok(());
+        }
+        if !outcome.new_texts.is_empty() {
+            batch.combined_text =
+                format!("{}\n{}", batch.combined_text, outcome.new_texts.join("\n"));
+            batch.reply_to_external_id = outcome.reply_to_external_id;
+            batch.last_external_msg_id = outcome
+                .last_external_msg_id
+                .unwrap_or(batch.last_external_msg_id);
+        }
+    }
+
+    let _permit = llm_sem.acquire().await.context("LLM-семфор отменён")?;
+    let generated = generate_telegram_reply(orchestrator, batch.clone()).await?;
+    if let Some(reason) = generated.skip_reason {
+        tg_queue::mark_batch_skipped(&orchestrator.pool, &ids, reason).await?;
+        return Ok(());
+    }
+
+    let planned_json = queue::encode_planned_reply(generated.bubbles, batch.reply_to_external_id)?;
+    tg_queue::save_planned_reply(&orchestrator.pool, &ids, &planned_json).await?;
+
+    let planned = queue::decode_planned_reply(&planned_json)?;
+    let mut last_bot_msg_id = None;
+    let mut sent_any = false;
+    for bubble in planned {
+        let _ = client.invoke(&UpdateStatus { offline: false }).await;
+        let _ = client
+            .action(peer_ref)
+            .oneshot(SendMessageTypingAction {})
+            .await;
+        sleep(Duration::from_millis(bubble.typing_ms)).await;
+        match send_text(
+            client,
+            peer_ref,
+            sent_msg_ids,
+            &bubble.text,
+            bubble.reply_to_external_id,
+            request_timeout,
+        )
+        .await
+        {
+            Ok(Some(msg_id)) => {
+                last_bot_msg_id = Some(msg_id);
+                sent_any = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("persona-tg: отправка MTProto прервана: {err:#}");
+                break;
+            }
+        }
+    }
+
+    let sent_at = Utc::now().to_rfc3339();
+    if let Some(msg_id) = last_bot_msg_id {
+        tg_queue::mark_batch_sent(&orchestrator.pool, &ids, msg_id, &sent_at).await?;
         note_sent_reply(
             orchestrator,
             &batch,
-            &person_id,
-            ActorRole::for_identity(&cfg.owner, &person_id, Some(&batch.tg_user_id)),
-            None,
-            false,
+            &generated.person_id,
+            last_bot_msg_id,
+            sent_any,
         )
         .await?;
-        let client_off = client.clone();
-        tokio::spawn(async move {
-            sleep(Duration::from_secs(10)).await;
-            let _ = client_off.invoke(&UpdateStatus { offline: true }).await;
-        });
-        return Ok(());
+    } else {
+        tg_queue::requeue_batch_on_error(
+            &orchestrator.pool,
+            &ids,
+            queue::retry_respond_after(rows[0].retry_count, now_ts),
+        )
+        .await?;
     }
-    let mut reply_to = batch.reply_to_external_id;
-    let res = deliver_reply(orchestrator, &batch, &person_id, bubbles, |bubble| {
-        let client = client.clone();
-        let sent_msg_ids = Arc::clone(&sent_msg_ids);
-        let reply_to = reply_to.take();
-        async move {
-            let _ = client.invoke(&UpdateStatus { offline: false }).await;
-            let _ = client
-                .action(peer_ref)
-                .oneshot(SendMessageTypingAction {})
-                .await;
-            sleep(bubble.typing_duration).await;
-            send_text(
-                &client,
-                peer_ref,
-                &sent_msg_ids,
-                &bubble.text,
-                reply_to,
-                request_timeout,
-            )
-            .await
-        }
-    })
-    .await;
 
-    // 2. Через 12 секунд после отправки ответа уходим из "в сети"
-    let client_off = client.clone();
-    tokio::spawn(async move {
-        sleep(Duration::from_secs(12)).await;
-        let _ = client_off.invoke(&UpdateStatus { offline: true }).await;
-    });
-    res
+    Ok(())
+}
+
+/// История, прочитанная после паузы/повтора, тоже фиксируется в очереди.
+async fn enqueue_catchup_rows(
+    orchestrator: &ChatOrchestrator,
+    chat_id: i64,
+    fresh: &[CatchupMessage],
+    now_ts: i64,
+) -> anyhow::Result<()> {
+    let received_at = Utc::now().to_rfc3339();
+    for msg in fresh {
+        tg_queue::enqueue_incoming(
+            &orchestrator.pool,
+            IncomingMessage {
+                channel: QueueChannel::Mtproto,
+                chat_id,
+                chat_type: "private",
+                tg_user_id: &msg.tg_user_id,
+                tg_username: msg.tg_username.as_deref(),
+                display_name: msg.display_name.as_deref(),
+                external_msg_id: msg.external_msg_id,
+                reply_to_external_id: msg.reply_to_external_id,
+                text: &msg.text,
+                status: QueueStatus::Skipped,
+                wait_reason: WaitReason::ActiveDialog,
+                respond_after: now_ts,
+                received_at: &received_at,
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn send_text(
@@ -513,63 +668,10 @@ async fn send_text(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_due(
-    cfg: &AppConfig,
-    orchestrator: &ChatOrchestrator,
-    client: &Client,
-    debouncer: &TgDebouncer,
-    payloads: &PendingPayloads,
-    peer_refs: &PeerRefs,
-    sent_msg_ids: &SentMsgIds,
-) -> anyhow::Result<()> {
-    let now = Utc::now().timestamp();
-    let request_timeout = Duration::from_secs(cfg.telegram.proxy.request_timeout_secs);
-    for chat in telegram_state::due_pending_chats(&orchestrator.pool, now).await? {
-        let Some(msg) = take_deferred(orchestrator, payloads, chat.chat_id).await? else {
-            continue;
-        };
-        let Some(peer_ref) = peer_refs.lock().await.get(&chat.chat_id).cloned() else {
-            continue;
-        };
-        let fresh =
-            fetch_catchup(cfg, client, peer_ref, &msg, sent_msg_ids, request_timeout).await?;
-        let outcome = catchup_and_reconcile(orchestrator, &msg, fresh).await?;
-        if outcome.owner_took_over {
-            info!(
-                "persona-tg: владелица ответила в чате {} до истечения паузы, отложенный ответ отменён",
-                chat.chat_id
-            );
-            continue;
-        }
-        let Some(mut batch) = debouncer.push_and_wait(msg).await else {
-            continue;
-        };
-        if !outcome.new_texts.is_empty() {
-            batch.combined_text =
-                format!("{}\n{}", batch.combined_text, outcome.new_texts.join("\n"));
-            batch.reply_to_external_id = outcome.reply_to_external_id;
-            batch.last_external_msg_id = outcome
-                .last_external_msg_id
-                .unwrap_or(batch.last_external_msg_id);
-        }
-        deliver(
-            cfg,
-            orchestrator,
-            client,
-            peer_ref,
-            Arc::clone(sent_msg_ids),
-            request_timeout,
-            batch,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 /// Прочитать хвост истории чата, чтобы не отвечать на уже устаревший контекст.
 async fn fetch_catchup(
     cfg: &AppConfig,
+    orchestrator: &ChatOrchestrator,
     client: &Client,
     peer_ref: PeerRef,
     pending: &PendingTgMessage,
@@ -581,6 +683,13 @@ async fn fetch_catchup(
     } else {
         cfg.owner.canonical_person_id.clone()
     };
+    let known_max = tg_queue::max_known_external_msg_id(
+        &orchestrator.pool,
+        QueueChannel::Mtproto,
+        pending.chat_id,
+    )
+    .await?
+    .unwrap_or(pending.external_msg_id);
     let mut iter = client.iter_messages(peer_ref).limit(50);
     let mut fresh = Vec::new();
     while let Some(message) = tokio::time::timeout(request_timeout, iter.next())
@@ -588,7 +697,7 @@ async fn fetch_catchup(
         .context("чтение истории MTProto по таймауту")??
     {
         let msg_id = message.id() as i64;
-        if msg_id <= pending.external_msg_id {
+        if msg_id <= known_max {
             continue;
         }
         if message.outgoing() && sent_msg_ids.lock().await.contains(&msg_id) {
@@ -646,7 +755,6 @@ async fn resolve_peer_ref(
     if let Some(peer_ref) = peer_refs.lock().await.get(&chat_id).cloned() {
         return Ok(Some(peer_ref));
     }
-
     let mut dialogs = client.iter_dialogs();
     while let Some(dialog) = dialogs.next().await? {
         if dialog.peer_id().bot_api_dialog_id() == Some(chat_id) {
