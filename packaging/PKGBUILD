@@ -1,5 +1,6 @@
 # Maintainer: Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
-pkgname=persona-chat-platform
+pkgbase=persona-chat-platform
+pkgname=('persona-web' 'persona-tg-bot')
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Conversational AI companion platform with Telegram-style UI, Hindsight/Qdrant memory and 9-layer security"
@@ -7,69 +8,78 @@ arch=('x86_64')
 url="https://melawy.ru"
 license=('AGPL-3.0-or-later')
 depends=('gcc-libs' 'glibc' 'sqlite')
-makedepends=('cargo' 'rust')
-optdepends=(
-    'ai-gateway: local inference routing gateway and firewall'
-    'qdrant: episodic vector memory backend'
-)
-backup=(
-    'etc/persona-chat-platform/config.toml'
-    'etc/persona-chat-platform/prompts/persona_system.md'
-)
+makedepends=('cargo' 'rust' 'git' 'nodejs')
 source=(
+    "${pkgbase}::git+file://${startdir}/..#commit=HEAD"
     "persona-chat-platform.sysusers"
     "persona-chat-platform.tmpfiles"
     "persona-web.service"
     "persona-tg-bot.service"
 )
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
-    cd "$startdir/.."
+    cd "${srcdir}/${pkgbase}"
     export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')" || cargo fetch
 }
 
 build() {
-    cd "$startdir/.."
+    cd "${srcdir}/${pkgbase}"
     export RUSTFLAGS="-C target-cpu=native"
-    export CARGO_TARGET_DIR=target
     cargo build --workspace --release --frozen || cargo build --workspace --release
 }
 
 check() {
-    cd "$startdir/.."
-    export CARGO_TARGET_DIR=target
+    cd "${srcdir}/${pkgbase}"
+    find crates/persona-web/assets -name '*.js' -exec node --check {} +
     cargo test --workspace --release --frozen || cargo test --workspace --release
 }
 
-package() {
-    cd "$startdir/.."
+package_persona-web() {
+    pkgdesc="Persona Chat Platform — Web UI & Admin Server"
+    optdepends=(
+        'ai-gateway: local inference routing gateway and firewall'
+        'qdrant: episodic vector memory backend'
+    )
+    backup=(
+        'etc/persona-chat-platform/config.toml'
+        'etc/persona-chat-platform/prompts/persona_system.md'
+    )
+    conflicts=('persona-chat-platform')
+    replaces=('persona-chat-platform')
 
-    # 1. Бинарники, конфигурация и системный промпт
+    cd "${srcdir}/${pkgbase}"
     install -Dm755 "target/release/persona-web" "${pkgdir}/usr/bin/persona-web"
-    install -Dm755 "target/release/persona-tg" "${pkgdir}/usr/bin/persona-tg-bot"
 
-    install -dm750 "${pkgdir}/etc/${pkgname}"
-    install -dm750 "${pkgdir}/etc/${pkgname}/prompts"
-    install -Dm640 "config.example.toml" "${pkgdir}/etc/${pkgname}/config.toml"
+    install -dm750 "${pkgdir}/etc/${pkgbase}"
+    install -dm750 "${pkgdir}/etc/${pkgbase}/prompts"
+    install -Dm640 "config.example.toml" "${pkgdir}/etc/${pkgbase}/config.toml"
     install -Dm640 "prompts/persona_system.md" \
-        "${pkgdir}/etc/${pkgname}/prompts/persona_system.md"
+        "${pkgdir}/etc/${pkgbase}/prompts/persona_system.md"
 
-    # 2. Systemd юнит
     install -Dm644 "${srcdir}/persona-web.service" \
         "${pkgdir}/usr/lib/systemd/system/persona-web.service"
-    install -Dm644 "${srcdir}/persona-tg-bot.service" \
-        "${pkgdir}/usr/lib/systemd/system/persona-tg-bot.service"
-
-    # 3. Системный пользователь (sysusers.d) и рабочая директория Btrfs +C (tmpfiles.d)
     install -Dm644 "${srcdir}/persona-chat-platform.sysusers" \
         "${pkgdir}/usr/lib/sysusers.d/persona-chat-platform.conf"
     install -Dm644 "${srcdir}/persona-chat-platform.tmpfiles" \
         "${pkgdir}/usr/lib/tmpfiles.d/persona-chat-platform.conf"
 
-    # 4. Лицензия AGPL-3.0-or-later и двуязычная документация
     install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
     install -Dm644 "README.ru.md" "${pkgdir}/usr/share/doc/${pkgname}/README.ru.md"
+}
+
+package_persona-tg-bot() {
+    pkgdesc="Persona Chat Platform — Telegram Userbot & Bot API Daemon"
+    depends=('gcc-libs' 'glibc' 'sqlite' 'persona-web')
+    optdepends=(
+        'amneziawg-tools: policy-routed AmneziaWG tunnel for Telegram'
+    )
+
+    cd "${srcdir}/${pkgbase}"
+    install -Dm755 "target/release/persona-tg" "${pkgdir}/usr/bin/persona-tg-bot"
+    install -Dm644 "${srcdir}/persona-tg-bot.service" \
+        "${pkgdir}/usr/lib/systemd/system/persona-tg-bot.service"
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

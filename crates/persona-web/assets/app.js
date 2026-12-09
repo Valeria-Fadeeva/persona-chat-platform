@@ -291,7 +291,7 @@
       if ($("header-avatar-letter")) $("header-avatar-letter").textContent = firstLetter;
       if ($("modal-avatar-letter")) $("modal-avatar-letter").textContent = firstLetter;
       if ($("modal-persona-title")) {
-        $("modal-persona-title").textContent = hist.persona_age ? ${pName}, ${hist.persona_age} : pName;
+        $("modal-persona-title").textContent = hist.persona_age ? `${pName}, ${hist.persona_age}` : pName;
       }
       if ($("modal-persona-location")) $("modal-persona-location").textContent = hist.persona_location || "";
       if ($("modal-persona-bio")) $("modal-persona-bio").textContent = hist.persona_bio || "";
@@ -311,7 +311,7 @@
       if (res.ok) {
         const data = await res.json();
         box.textContent = data.link_code;
-        box.title = Действует до ${data.expires_at};
+        box.title = `Действует до ${data.expires_at}`;
         box.classList.remove("hidden");
       } else {
         const err = await res.json().catch(() => ({}));
