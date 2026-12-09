@@ -307,10 +307,10 @@ async fn run_userbot_once(
                 &seen_in_msgs,
                 update,
             )
-                .await
-                {
-                    warn!("persona-tg: ошибка обработки обновления MTProto: {err:#}");
-                }
+            .await
+            {
+                warn!("persona-tg: ошибка обработки обновления MTProto: {err:#}");
+            }
         });
     }
 }
