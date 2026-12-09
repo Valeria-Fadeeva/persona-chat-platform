@@ -1,19 +1,19 @@
-# Fix Log (SPEC_9): Пробуждение входящего потока обновлений MTProto (`updates.getState`)
+# Fix Log (SPEC_9): Обновление потока MTProto по таймауту (15s catch_up) и фильтр ботов
 
 ## Симптом
-- После запуска `persona-tg-bot` начальный `catch_up: true` вычитывал накопившиеся входящие сообщения, однако последующие новые входящие сообщения от собеседников не поступали в `updates.next()` до тех пор, пока на аккаунте не происходило исходящее действие (`messages.sendMessage`) или перезапуск сервиса.
-- В таблице `tg_message_queue` при этом корректно фиксировались только записи после пробуждения сессии.
+- Входящие личные сообщения не попадали в `updates.next()` без исходящих действий или рестарта сервиса, если параллельно был открыт другой клиент Telegram на этом же аккаунте (сервер не присылал push для второстепенной сессии, а вызов `updates::GetState` через `client.invoke` шёл в обход `MessageBox`).
+- Рассылки от Telegram-ботов (у которых `PeerKind::User`, но `user.is_bot() == true`) попадали в `tg_message_queue` и получали ответы.
 
 ## Причина
-- В протоколе MTProto для второстепенных / неактивных клиентских сессий (`SenderPool` в `grammers`) сервер Telegram может задерживать доставку входящих `UpdateShortMessage` / `UpdateNewMessage` до тех пор, пока клиент не синхронизирует счётчик состояния обновлений (`pts`/`qts`/`seq`).
-- Поскольку из `mtproto.rs` (по правилам `SPEC_9`) был полностью удалён опрос диалогов (`iter_dialogs`), фоновый диспетчер не выполнял лёгких RPC-вызовов синхронизации `pts`.
+- В `grammers-client` начальный вызов `updates.getDifference` выполняется внутри `client.stream_updates(..., UpdatesConfiguration { catch_up: true })` при инициализации потока.
+- В `handle_update` отсутствовала проверка `user.is_bot()`, из-за чего сервисные/рекламные боты считались обычными собеседниками.
 
 ## Решение
-- В `crates/persona-tg/src/mtproto.rs` в фоновый цикл `dispatcher` добавлен таймер `state_sync_ticker` с интервалом `10` секунд, выполняющий нативный 16-байтовый RPC-запрос `tl::functions::updates::GetState {}` под `request_timeout`.
-- Запрос не читает историю чатов, не затрагивает статус «в сети» / «прочитано» и не провоцирует `FLOOD_WAIT`, но гарантирует синхронизацию `pts` на сервере Telegram и мгновенную доставку новых входящих сообщений в непрерываемый поток `updates.next().await`.
+- В `crates/persona-tg/src/mtproto.rs` ожидание `updates.next()` обёрнуто в `tokio::time::timeout(Duration::from_secs(15), ...)`: при отсутствии обновлений в течение 15 секунд сессия сохраняет `pts` (`updates.sync_update_state().await`) и возвращает `Ok(())` в `reconnect_loop`, который пересоздаёт `SenderPool` с `catch_up: true` (`updates.getDifference`).
+- В `handle_update` добавлена проверка `if user.is_bot() { return Ok(()); }`, исключающая попадание сообщений от ботов в `tg_message_queue`.
 
 ## Проверка
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace -- --quiet`
-- Живой тест отправки сообщения с внешнего аккаунта на аккаунт Userbot без перезапуска `persona-tg-bot.service`.
+- Тест доставки входящего личного сообщения при параллельно открытом втором клиенте Telegram без ручного перезапуска сервиса.

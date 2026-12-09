@@ -21,10 +21,7 @@ use grammers_client::{
     Client,
     message::InputMessage,
     peer::Peer,
-    tl::{
-        functions::{account::UpdateStatus, updates::GetState},
-        types::SendMessageTypingAction,
-    },
+    tl::{functions::account::UpdateStatus, types::SendMessageTypingAction},
     update::Update,
 };
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
@@ -181,14 +178,6 @@ async fn run_userbot_once(
         me.username()
     );
 
-    let mut updates = tokio::time::timeout(
-        request_timeout,
-        client.stream_updates(pool.updates, UpdatesConfiguration { catch_up: true }),
-    )
-    .await
-    .context("stream_updates по таймауту")?
-    .map_err(|err| anyhow::anyhow!("stream_updates: {err}"))?;
-
     let peer_refs: PeerRefs = Arc::new(Mutex::new(HashMap::new()));
     let sent_msg_ids: SentMsgIds = Arc::new(Mutex::new(HashSet::new()));
     let seen_in_msgs: SeenInMsgs = Arc::new(Mutex::new(HashSet::new()));
@@ -205,7 +194,6 @@ async fn run_userbot_once(
         let sent_msg_ids = Arc::clone(&sent_msg_ids);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            let mut state_sync_ticker = tokio::time::interval(Duration::from_secs(10));
             let mut proactive_ticker = tokio::time::interval(Duration::from_secs(60));
             let mut failures = 0u32;
             loop {
@@ -235,13 +223,6 @@ async fn run_userbot_once(
                      }
                         }
                     }
-                    _ = state_sync_ticker.tick() => {
-                        let _ = tokio::time::timeout(
-                            request_timeout,
-                            client.invoke(&GetState {}),
-                        )
-                        .await;
-                    }
                     _ = proactive_ticker.tick() => {
                         let _guard = proactive_lock.lock().await;
                         match scheduler::collect_due_proactive_messages(&cfg, &orchestrator).await {
@@ -257,12 +238,12 @@ async fn run_userbot_once(
                                                 None,
                                                 request_timeout,
                                             )
-                                            .await
-                                            {
-                                                warn!(
-                                                    "persona-tg: proactive ping (MTProto) в чат {chat_id}: {err:#}"
-                                                );
-                                            }
+                                                .await
+                                                {
+                                                    warn!(
+                                                        "persona-tg: proactive ping (MTProto) в чат {chat_id}: {err:#}"
+                                                    );
+                                                }
                                         }
                                         Ok(None) => {
                                             warn!(
@@ -287,22 +268,40 @@ async fn run_userbot_once(
         })
     };
     let _dispatcher_guard = RunnerGuard(dispatcher);
-
-    info!("persona-tg: MTProto Userbot-контур запущен (SQLite-очередь)");
+    let mut updates = tokio::time::timeout(
+        request_timeout,
+        client.stream_updates(pool.updates, UpdatesConfiguration { catch_up: true }),
+    )
+    .await
+    .context("stream_updates по таймауту")?
+    .map_err(|err| anyhow::anyhow!("stream_updates: {err}"))?;
+    info!("persona-tg: MTProto Userbot-контур запущен (SQLite-очередь + 15s catch_up)");
     loop {
-        let update = tokio::select! {
+        let next_res = tokio::select! {
             biased;
             res = &mut dispatch_err_rx => {
                 if let Ok(err) = res {
                     let _ = updates.sync_update_state().await;
                     return Err(err);
                 }
-                updates.next().await.context("поток обновлений MTProto")?
+                return Ok(());
             }
-            upd = updates.next() => upd.context("поток обновлений MTProto")?,
+            step = tokio::time::timeout(Duration::from_secs(15), updates.next()) => step,
+        };
+        let update = match next_res {
+            Ok(Ok(upd)) => upd,
+            Ok(Err(err)) => {
+                let _ = updates.sync_update_state().await;
+                return Err(err).context("поток обновлений MTProto");
+            }
+            Err(_) => {
+                // Каждые 15 секунд тишины синхронизируем state и возвращаем Ok(()),
+                // чтобы reconnect_loop пересоздал SenderPool с catch_up: true (updates.getDifference).
+                let _ = updates.sync_update_state().await;
+                return Ok(());
+            }
         };
         let _ = updates.sync_update_state().await;
-
         let cfg = Arc::clone(&cfg);
         let orchestrator = orchestrator.clone();
         let peer_refs = Arc::clone(&peer_refs);
@@ -325,7 +324,6 @@ async fn run_userbot_once(
         });
     }
 }
-
 async fn handle_update(
     cfg: &AppConfig,
     orchestrator: &ChatOrchestrator,
@@ -389,7 +387,6 @@ async fn handle_update(
         queue::mark_owner_takeover(&orchestrator.pool, QueueChannel::Mtproto, chat_id).await?;
         return Ok(());
     }
-
     let msg_id = message.id() as i64;
     if !seen_in_msgs.lock().await.insert((chat_id, msg_id)) {
         return Ok(());
@@ -407,6 +404,9 @@ async fn handle_update(
     }
     let (tg_username, display_name) = match message.sender() {
         Some(Peer::User(user)) => {
+            if user.is_bot() {
+                return Ok(());
+            }
             let display_name = format!(
                 "{} {}",
                 user.first_name().unwrap_or(""),
@@ -432,7 +432,6 @@ async fn handle_update(
         return Ok(());
     };
     peer_refs.lock().await.insert(chat_id, peer_ref);
-
     let now = Utc::now();
     let decision =
         queue::classify_incoming(cfg, &orchestrator.pool, chat_id, &tg_user_id, text, now).await?;
@@ -459,7 +458,6 @@ async fn handle_update(
     }
     Ok(())
 }
-
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_due(
     cfg: &AppConfig,
@@ -484,7 +482,6 @@ async fn dispatch_due(
     {
         telegram_state::set_pending_after_pause(&orchestrator.pool, chat_id, false).await?;
     }
-
     let Some(peer_ref) = resolve_peer_ref(client, peer_refs, chat_id).await? else {
         tg_queue::requeue_batch_on_error(
             &orchestrator.pool,
@@ -494,13 +491,11 @@ async fn dispatch_due(
         .await?;
         return Ok(());
     };
-
     // Фаза 3 SPEC_9: «в сети» и две галочки только когда пачка реально взята в работу.
     let _ = client.invoke(&UpdateStatus { offline: false }).await;
     let _ = client.mark_as_read(peer_ref).await;
     let _ = client.mark_as_read(peer_ref).await;
     let _offline_guard = OfflineGuard(client.clone());
-
     let mut batch = queue::queued_to_batch(&rows)?;
     let needs_catchup = rows.iter().any(|row| {
         matches!(
@@ -548,17 +543,14 @@ async fn dispatch_due(
                 .unwrap_or(batch.last_external_msg_id);
         }
     }
-
     let _permit = llm_sem.acquire().await.context("LLM-семфор отменён")?;
     let generated = generate_telegram_reply(orchestrator, batch.clone()).await?;
     if let Some(reason) = generated.skip_reason {
         tg_queue::mark_batch_skipped(&orchestrator.pool, &ids, reason).await?;
         return Ok(());
     }
-
     let planned_json = queue::encode_planned_reply(generated.bubbles, batch.reply_to_external_id)?;
     tg_queue::save_planned_reply(&orchestrator.pool, &ids, &planned_json).await?;
-
     let planned = queue::decode_planned_reply(&planned_json)?;
     let mut last_bot_msg_id = None;
     let mut sent_any = false;
@@ -590,7 +582,6 @@ async fn dispatch_due(
             }
         }
     }
-
     let sent_at = Utc::now().to_rfc3339();
     if let Some(msg_id) = last_bot_msg_id {
         tg_queue::mark_batch_sent(&orchestrator.pool, &ids, msg_id, &sent_at).await?;
@@ -610,10 +601,8 @@ async fn dispatch_due(
         )
         .await?;
     }
-
     Ok(())
 }
-
 /// История, прочитанная после паузы/повтора, тоже фиксируется в очереди.
 async fn enqueue_catchup_rows(
     orchestrator: &ChatOrchestrator,
@@ -645,7 +634,6 @@ async fn enqueue_catchup_rows(
     }
     Ok(())
 }
-
 async fn send_text(
     client: &Client,
     peer_ref: PeerRef,
@@ -678,7 +666,6 @@ async fn send_text(
     }
     Ok(None)
 }
-
 /// Прочитать хвост истории чата, чтобы не отвечать на уже устаревший контекст.
 async fn fetch_catchup(
     cfg: &AppConfig,
@@ -757,7 +744,6 @@ async fn fetch_catchup(
     }
     Ok(fresh)
 }
-
 async fn resolve_peer_ref(
     client: &Client,
     peer_refs: &PeerRefs,
